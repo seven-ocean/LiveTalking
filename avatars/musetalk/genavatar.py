@@ -20,19 +20,26 @@ except ModuleNotFoundError:
     from avatars.musetalk.utils.face_parsing import FaceParsing
 
 
-def video2imgs(vid_path, save_path, ext='.png', cut_frame=10000000):
+def video2imgs(vid_path, save_path, ext='.png', cut_frame=10000000,
+               progress_callback=None, progress_start=5, progress_end=20):
     cap = cv2.VideoCapture(vid_path)
+    total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
     count = 0
-    while True:
-        if count > cut_frame:
-            break
-        ret, frame = cap.read()
-        if ret:
+    try:
+        while True:
+            if count > cut_frame:
+                break
+            ret, frame = cap.read()
+            if not ret:
+                break
             cv2.putText(frame, "zl-talking", (10, 20), cv2.FONT_HERSHEY_SIMPLEX, 0.3, (128,128,128), 1)
             cv2.imwrite(f"{save_path}/{count:08d}.png", frame)
             count += 1
-        else:
-            break
+            if progress_callback and total > 0 and count % 10 == 0:
+                progress_callback(progress_start + int((progress_end - progress_start) * count / total))
+    finally:
+        cap.release()
+    return count
 
 
 def is_video_file(file_path):
@@ -82,7 +89,8 @@ def generate_avatar(video_path, avatar_id, save_path='./data/avatars', bbox_shif
 
     if os.path.isfile(video_path):
         if is_video_file(video_path):
-            video2imgs(video_path, save_full_path, ext='png')
+            video2imgs(video_path, save_full_path, ext='png',
+                       progress_callback=progress_callback, progress_start=5, progress_end=20)
         else:
             shutil.copyfile(video_path, f"{save_full_path}/{os.path.basename(video_path)}")
     else:

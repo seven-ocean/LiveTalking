@@ -71,6 +71,21 @@
         #taskProgressArea { display: none; }
         .invalid-input { border-color: #dc3545 !important; }
         .hint-text { font-size: 0.8rem; color: #b2bec3; }
+        .model-help { position: relative; display: inline-flex; }
+        .model-help-btn {
+            width: 20px; height: 20px; padding: 0; line-height: 1;
+            font-size: 0.75rem; font-weight: 700; border-radius: 50%;
+        }
+        .model-help-panel {
+            position: absolute; z-index: 1080; top: 26px; left: -10px;
+            width: min(480px, 86vw); padding: 12px 14px;
+            background: #fff; color: #2d3436;
+            border: 1px solid #dee2e6; border-radius: 10px;
+            box-shadow: 0 10px 30px rgba(0, 0, 0, 0.18);
+            font-size: 0.78rem; line-height: 1.55; font-weight: 400;
+        }
+        .model-help-panel table { font-size: 0.72rem; margin-bottom: 6px; }
+        .model-help-panel .rec { color: #b9770e; }
     </style>
 </head>
 <body>
@@ -114,10 +129,19 @@
                             </div>
                         </div>
                         <div class="mb-3">
-                            <label class="form-label">算法模型</label>
+                            <label class="form-label d-flex align-items-center">
+                                算法模型
+                                <span class="model-help ms-2">
+                                    <button type="button" class="btn btn-outline-secondary model-help-btn" id="modelHelpBtn"
+                                            aria-label="模型选择和参数填写帮助">?</button>
+                                    <div class="model-help-panel d-none" id="modelHelpPanel" role="dialog"></div>
+                                </span>
+                            </label>
                             <select class="form-select" id="modelSelect">
-                                <option value="wav2lip">Wav2Lip</option>
-                                <option value="musetalk">MuseTalk</option>
+                                <option value="wav2lip_96">Wav2Lip 96（720p/远景，GAN）</option>
+                                <option value="wav2lip">Wav2Lip（1080p/中景，256）</option>
+                                <option value="wav2lip_384">Wav2Lip 384（实验，近景/高分辨率）</option>
+                                <option value="musetalk">MuseTalk（质量优先）</option>
                             </select>
                         </div>
                         <div class="mb-3">
@@ -128,30 +152,46 @@
                                 <div class="param-group">
                                     <div class="row">
                                         <div class="col-6 mb-2">
-                                            <label class="form-label small">图像大小</label>
-                                            <input type="number" class="form-control form-control-sm" id="imgSizeInput" value="256">
+                                            <label class="form-label small">工作分辨率</label>
+                                            <select class="form-select form-select-sm" id="workResolutionInput">
+                                                <option value="720p" selected>720p（默认，更快）</option>
+                                                <option value="1080p">1080p（更清晰）</option>
+                                                <option value="source">保持原分辨率（4K，更慢）</option>
+                                            </select>
                                         </div>
-                                        <div class="col-6 mb-2">
+                                        <div class="col-6 mb-2 d-flex align-items-end">
+                                            <div class="form-check">
+                                                <input class="form-check-input" type="checkbox" id="autoParamsInput" checked>
+                                                <label class="form-check-label small" for="autoParamsInput">自动参数（按视频/模型推荐）</label>
+                                            </div>
+                                        </div>
+                                    </div>
+                                    <div class="row">
+                                        <div class="col-6 mb-2" data-param="wav2lip">
+                                            <label class="form-label small">图像大小 <span class="hint-text">(按模型固定：96/256/384)</span></label>
+                                            <input type="number" class="form-control form-control-sm" id="imgSizeInput" value="256" readonly>
+                                        </div>
+                                        <div class="col-6 mb-2" data-param="musetalk">
                                             <label class="form-label small">BBox Shift (musetalk)</label>
                                             <input type="number" class="form-control form-control-sm" id="bboxShiftInput" value="0">
                                         </div>
                                     </div>
                                     <div class="row">
-                                        <div class="col-6 mb-2">
+                                        <div class="col-6 mb-2" data-param="wav2lip">
                                             <label class="form-label small">Pads (上下左右)</label>
                                             <input type="text" class="form-control form-control-sm" id="padsInput" value="0 10 0 0" placeholder="0 10 0 0">
                                         </div>
-                                        <div class="col-6 mb-2">
+                                        <div class="col-6 mb-2" data-param="wav2lip">
                                             <label class="form-label small">人脸检测批大小</label>
                                             <input type="number" class="form-control form-control-sm" id="faceDetBatchInput" value="4">
                                         </div>
                                     </div>
                                     <div class="row">
-                                        <div class="col-6 mb-2">
+                                        <div class="col-6 mb-2" data-param="musetalk">
                                             <label class="form-label small">Extra Margin (musetalk)</label>
                                             <input type="number" class="form-control form-control-sm" id="extraMarginInput" value="10">
                                         </div>
-                                        <div class="col-6 mb-2">
+                                        <div class="col-6 mb-2" data-param="musetalk">
                                             <label class="form-label small">Parsing Mode (musetalk)</label>
                                             <select class="form-select form-select-sm" id="parsingModeInput">
                                                 <option value="jaw">jaw</option>
@@ -159,6 +199,7 @@
                                             </select>
                                         </div>
                                     </div>
+                                    <div class="hint-text">自动参数开启时，以上模型参数由后端按源视频和模型约束计算；关闭后才会使用这里的值。</div>
                                 </div>
                             </div>
                         </div>
@@ -174,6 +215,17 @@
                 <div class="card-body">
                     <div class="mb-2">
                         <input type="file" class="form-control" id="videoFileInput" accept="video/*">
+                    </div>
+                    <div id="sourceMeta" class="alert alert-light border py-2 px-2 small d-none"></div>
+                    <div id="uploadProgressArea" class="mt-2 d-none">
+                        <div class="d-flex justify-content-between small mb-1">
+                            <span id="uploadStatusText">上传中...</span>
+                            <span id="uploadProgressText">0%</span>
+                        </div>
+                        <div class="progress">
+                            <div class="progress-bar progress-bar-striped progress-bar-animated" id="uploadProgressBar"
+                                 role="progressbar" style="width: 0%">0%</div>
+                        </div>
                     </div>
                     <video id="videoPlayer" class="video-preview" controls></video>
                     <div class="d-flex justify-content-between mt-2 time-label">
@@ -305,6 +357,7 @@
                     <button type="button" class="btn btn-submit w-100" id="submitBtn">
                         <i class="bi bi-magic me-2"></i>创建形象
                     </button>
+                    <div id="effectiveSummary" class="hint-text mt-2"></div>
                     <div id="taskProgressArea" class="mt-3">
                         <div class="d-flex justify-content-between small mb-1">
                             <span id="taskStatusText" class="text-muted">任务处理中...</span>
@@ -343,12 +396,22 @@
 <script src="vendor/bootstrap/bootstrap.bundle.min.js"></script>
 <script>
     // ── 状态 ──────────────────────────────────────────────
+    const MAX_UPLOAD_BYTES = 16 * 1024 * 1024 * 1024;
     const videoPlayer = document.getElementById('videoPlayer');
     const videoFileInput = document.getElementById('videoFileInput');
+    const modelSelect = document.getElementById('modelSelect');
+    const workResolutionInput = document.getElementById('workResolutionInput');
+    const autoParamsInput = document.getElementById('autoParamsInput');
+    const sourceMetaEl = document.getElementById('sourceMeta');
+    const effectiveSummaryEl = document.getElementById('effectiveSummary');
+    const modelHelpBtn = document.getElementById('modelHelpBtn');
+    const modelHelpPanel = document.getElementById('modelHelpPanel');
     let videoObjectUrl = null;
     let videoDuration = 0;
     let editingAvatarId = null;   // 非空 = 编辑模式（更新动作）
     let pollingTimer = null;
+    let sourceMeta = null;
+    let serverFreeBytes = null;
 
     // 动作定义：idle=待机(仅画面) / reply=讲解(画面+音频) / think=思考(画面+音频)
     const ACTION_NAMES = { idle: '待机', reply: '讲解', think: '思考' };
@@ -360,6 +423,216 @@
         const m = Math.floor(sec / 60);
         const s = sec - m * 60;
         return String(m).padStart(2, '0') + ':' + s.toFixed(1).padStart(4, '0');
+    }
+
+    function formatBytes(bytes) {
+        const n = Number(bytes) || 0;
+        if (n < 1024) return n + ' B';
+        if (n < 1024 * 1024) return (n / 1024).toFixed(1) + ' KB';
+        if (n < 1024 * 1024 * 1024) return (n / 1024 / 1024).toFixed(1) + ' MB';
+        return (n / 1024 / 1024 / 1024).toFixed(2) + ' GB';
+    }
+
+    function targetWorkSize(width, height, resolution) {
+        if (!width || !height) return { width: 0, height: 0 };
+        if (resolution === 'source') return { width: width, height: height };
+        const maxSide = resolution === '720p' ? 1280 : 1920;
+        if (Math.max(width, height) <= maxSide) return { width: width, height: height };
+        const scale = maxSide / Math.max(width, height);
+        return {
+            width: Math.max(2, Math.round(width * scale / 2) * 2),
+            height: Math.max(2, Math.round(height * scale / 2) * 2),
+        };
+    }
+
+    function updateSourceSummary() {
+        if (!sourceMeta || !sourceMeta.width || !sourceMeta.height) {
+            sourceMetaEl.classList.add('d-none');
+            effectiveSummaryEl.textContent = '';
+            refreshModelHelpIfVisible();
+            return;
+        }
+        const work = targetWorkSize(sourceMeta.width, sourceMeta.height, workResolutionInput.value);
+        const compressed = work.width < sourceMeta.width ? '（等比压缩）' : '';
+        const lines = [
+            `源视频：${sourceMeta.width}×${sourceMeta.height} · ${fmtTime(sourceMeta.duration)} · ${formatBytes(sourceMeta.size)}`,
+            `将按 ${work.width}×${work.height} / 25fps 生成${compressed}`,
+        ];
+        if (workResolutionInput.value === 'source' && Math.max(sourceMeta.width, sourceMeta.height) > 1920) {
+            lines.push('保留原分辨率会显著增加生成时间、磁盘和内存占用；长视频建议切回 1080p。');
+        }
+        if (serverFreeBytes) {
+            lines.push(`本机可用磁盘约 ${formatBytes(serverFreeBytes)}`);
+        }
+        sourceMetaEl.innerHTML = lines.join('<br>');
+        sourceMetaEl.classList.remove('d-none');
+        effectiveSummaryEl.textContent =
+            `预计工作尺寸 ${work.width}×${work.height} / 25fps，参数模式：${autoParamsInput.checked ? '自动' : '自定义'}`;
+        refreshModelHelpIfVisible();
+    }
+
+    /** 按工作分辨率/源视频给出模型大小建议：720p 远景 → 96；1080p 中景 → 256；4K/近景 → 384 */
+    function recommendModel() {
+        const srcMax = sourceMeta && sourceMeta.width
+            ? Math.max(sourceMeta.width, sourceMeta.height)
+            : 0;
+        const work = workResolutionInput.value;
+        if (work === '720p' || (srcMax && srcMax <= 1280)) {
+            return {
+                model: 'wav2lip_96',
+                name: 'Wav2Lip 96（96×96）',
+                reason: '720p 远景/全身，人脸通常只有一两百像素；96 是模型原生输入，不用把小人脸放大',
+            };
+        }
+        if (work === '1080p') {
+            return {
+                model: 'wav2lip',
+                name: 'Wav2Lip 256（256×256）',
+                reason: '1080p 中景/半身，人脸像素足够，256 细节更稳',
+            };
+        }
+        return {
+            model: 'wav2lip_384',
+            name: 'Wav2Lip 384（384×384）',
+            reason: '保留 4K/近景，人脸大，384 能保留更多嘴部细节',
+        };
+    }
+
+    function refreshModelHelp() {
+        if (!modelHelpPanel) return;
+        const rec = recommendModel();
+        const srcText = sourceMeta && sourceMeta.width
+            ? `源 ${sourceMeta.width}×${sourceMeta.height} / 工作 ${workResolutionInput.value}`
+            : `当前工作分辨率 ${workResolutionInput.value}`;
+        const active = modelSelect.value === rec.model ? '（当前已选中）' : '';
+        const applyBtn = modelSelect.value === rec.model
+            ? ''
+            : `<button type="button" class="btn btn-sm btn-warning py-0 px-1 ms-1" id="applyRecommendBtn" data-model="${rec.model}">采用建议</button>`;
+        modelHelpPanel.innerHTML = `
+            <div class="fw-bold mb-1">怎么选模型</div>
+            <div>720p 远景/全身 → <b>Wav2Lip 96</b>（96×96）</div>
+            <div>1080p 中景/半身 → <b>Wav2Lip 256</b>（256×256）</div>
+            <div>4K/近景 → <b>Wav2Lip 384</b>（384×384）</div>
+            <div class="rec mt-1">${srcText}：建议 <b>${rec.name}</b>${active}${applyBtn}</div>
+            <div class="fw-bold mt-2 mb-1">参数怎么填（“自动参数”勾选时不用手填）</div>
+            <table class="table table-sm table-bordered mb-1">
+                <thead><tr><th>模型</th><th>图像大小</th><th>Pads</th><th>检测批大小</th></tr></thead>
+                <tbody>
+                    <tr><td>96</td><td>96（固定）</td><td>0 10 0 0</td><td>8</td></tr>
+                    <tr><td>256</td><td>256（固定）</td><td>0 10 0 0</td><td>4（1080p）</td></tr>
+                    <tr><td>384</td><td>384（固定）</td><td>0 10 0 0（1080p）<br>0 20 0 0（4K）</td><td>4（1080p）<br>1（4K）</td></tr>
+                </tbody>
+            </table>
+            <div class="hint-text">Pads 1080p 用 10、4K 用 20；检测批大小 720p=8、1080p=4、4K=1。384 推理固定 batch=1。</div>
+            <div class="fw-bold mt-2 mb-1">后台管理“模型名称”怎么填</div>
+            <div>96 → <b>wav2lip_96</b>；256 → <b>wav2lip</b>；384 → <b>wav2lip_384</b>；MuseTalk → <b>musetalk</b></div>`;
+        const btn = document.getElementById('applyRecommendBtn');
+        if (btn) {
+            btn.addEventListener('click', () => {
+                modelSelect.value = btn.dataset.model;
+                applyModelParams();
+                hideModelHelp();
+            });
+        }
+    }
+
+    function showModelHelp() {
+        if (!modelHelpPanel) return;
+        refreshModelHelp();
+        modelHelpPanel.classList.remove('d-none');
+    }
+
+    function hideModelHelp() {
+        if (modelHelpPanel) modelHelpPanel.classList.add('d-none');
+    }
+
+    function refreshModelHelpIfVisible() {
+        if (modelHelpPanel && !modelHelpPanel.classList.contains('d-none')) refreshModelHelp();
+    }
+
+    function applyModelParams() {
+        const model = modelSelect.value;
+        // wav2lip_96 / wav2lip_384 复用 wav2lip 的高级参数（pads/face_det_batch_size 等），只是 img_size 固定
+        const paramModel = (model === 'wav2lip_384' || model === 'wav2lip_96') ? 'wav2lip' : model;
+        document.querySelectorAll('[data-param]').forEach(el => {
+            el.classList.toggle('d-none', el.dataset.param !== paramModel);
+        });
+        const imgSize = document.getElementById('imgSizeInput');
+        if (imgSize) {
+            if (model === 'wav2lip_384') imgSize.value = 384;
+            else if (model === 'wav2lip_96') imgSize.value = 96;
+            else imgSize.value = 256;
+        }
+        updateSourceSummary();
+    }
+
+    function setParamInputsDisabled() {
+        const disabled = autoParamsInput.checked;
+        ['bboxShiftInput', 'padsInput', 'faceDetBatchInput', 'extraMarginInput', 'parsingModeInput'].forEach(id => {
+            const el = document.getElementById(id);
+            if (el) el.disabled = disabled;
+        });
+        const imgSize = document.getElementById('imgSizeInput');
+        if (imgSize) imgSize.readOnly = true;
+        updateSourceSummary();
+    }
+
+    async function loadStorageInfo() {
+        try {
+            const resp = await fetch('/api/avatar/storage');
+            const result = await resp.json();
+            if (result.code === 0 && result.data) {
+                serverFreeBytes = Number(result.data.free) || 0;
+                updateSourceSummary();
+            }
+        } catch (_) {
+            /* 老版本服务没有该接口时忽略 */
+        }
+    }
+
+    function showUploadProgress(pct, text) {
+        const area = document.getElementById('uploadProgressArea');
+        const bar = document.getElementById('uploadProgressBar');
+        const label = document.getElementById('uploadProgressText');
+        const status = document.getElementById('uploadStatusText');
+        if (!area || !bar) return;
+        area.classList.remove('d-none');
+        bar.style.width = pct + '%';
+        bar.textContent = pct + '%';
+        label.textContent = pct + '%';
+        status.textContent = text || '上传中...';
+    }
+
+    function hideUploadProgress() {
+        const area = document.getElementById('uploadProgressArea');
+        if (area) area.classList.add('d-none');
+    }
+
+    function uploadAvatarTask(formData) {
+        return new Promise((resolve, reject) => {
+            const xhr = new XMLHttpRequest();
+            xhr.open('POST', '/api/avatar/task');
+            xhr.upload.onprogress = (event) => {
+                if (!event.lengthComputable) return;
+                const pct = Math.min(99, Math.round(event.loaded / event.total * 100));
+                showUploadProgress(pct, '上传中...');
+            };
+            xhr.onload = () => {
+                let result = null;
+                try { result = JSON.parse(xhr.responseText || '{}'); } catch (_) { /* ignore */ }
+                if (xhr.status === 413) {
+                    reject(new Error('上传被网关/nginx 拒绝（413）。请确认服务端已升级并允许大文件转发'));
+                    return;
+                }
+                if (xhr.status !== 200 || !result) {
+                    reject(new Error(`HTTP ${xhr.status}${result && result.msg ? '：' + result.msg : ''}`));
+                    return;
+                }
+                resolve(result);
+            };
+            xhr.onerror = () => reject(new Error('上传网络错误'));
+            xhr.send(formData);
+        });
     }
 
     function getSeg(actionKey) {
@@ -448,6 +721,9 @@
     videoFileInput.addEventListener('change', () => {
         const file = videoFileInput.files[0];
         if (!file) return;
+        sourceMeta = null;
+        sourceMetaEl.classList.add('d-none');
+        hideUploadProgress();
         if (videoObjectUrl) URL.revokeObjectURL(videoObjectUrl);
         videoObjectUrl = URL.createObjectURL(file);
         videoPlayer.src = videoObjectUrl;
@@ -458,6 +734,14 @@
     videoPlayer.addEventListener('loadedmetadata', () => {
         videoDuration = videoPlayer.duration || 0;
         document.getElementById('durationLabel').textContent = fmtTime(videoDuration);
+        const file = videoFileInput.files[0];
+        sourceMeta = {
+            width: videoPlayer.videoWidth || 0,
+            height: videoPlayer.videoHeight || 0,
+            duration: videoDuration,
+            size: file ? file.size : 0,
+        };
+        updateSourceSummary();
         refreshBadges();
     });
 
@@ -515,10 +799,12 @@
         if (avatarId.endsWith('_reply')) { alert('形象 ID 不能以 _reply 结尾（该后缀为讲解子形象保留）'); return; }
         if (!name) { alert('请填写形象名称'); return; }
         if (!file) { alert('请上传主视频'); return; }
-        // 服务端上传上限 8GB；形象文件通常最大约 5GB，超过 5GB 提前提示
-        if (file.size > 5 * 1024 * 1024 * 1024) {
-            alert('视频超过 5GB，请压缩/裁短后再提交');
+        if (file.size > MAX_UPLOAD_BYTES) {
+            alert(`视频超过 ${formatBytes(MAX_UPLOAD_BYTES)}，请压缩/裁短后再提交`);
             return;
+        }
+        if (serverFreeBytes && file.size > serverFreeBytes * 0.6) {
+            if (!confirm(`本机可用磁盘约 ${formatBytes(serverFreeBytes)}，视频 ${formatBytes(file.size)}，空间可能不足。继续上传？`)) return;
         }
 
         const collected = collectActions();
@@ -533,8 +819,10 @@
         formData.append('name', name);
         formData.append('video_file', file);
         formData.append('actions', JSON.stringify(collected.actions));
-        // 高级参数
-        formData.append('img_size', document.getElementById('imgSizeInput').value);
+        formData.append('auto_params', autoParamsInput.checked ? 'true' : 'false');
+        formData.append('work_resolution', workResolutionInput.value);
+        // 高级参数：自动模式下后端会忽略；img_size 由模型固定为 256
+        formData.append('img_size', model === 'wav2lip_384' ? '384' : (model === 'wav2lip_96' ? '96' : '256'));
         formData.append('bbox_shift', document.getElementById('bboxShiftInput').value);
         formData.append('pads', document.getElementById('padsInput').value);
         formData.append('face_det_batch_size', document.getElementById('faceDetBatchInput').value);
@@ -542,32 +830,28 @@
         formData.append('parsing_mode', document.getElementById('parsingModeInput').value);
 
         // 创建/编辑统一走异步任务：编辑模式携带 skip_base，后端仅当讲解片段/基座推理源变化时重建基座
-        const endpoint = '/api/avatar/task';
         if (editingAvatarId) formData.append('skip_base', 'true');
 
         const submitBtn = document.getElementById('submitBtn');
         submitBtn.disabled = true;
+        showUploadProgress(0, '准备上传...');
         submitBtn.innerHTML = '<span class="spinner-border spinner-border-sm me-2"></span>上传中...';
 
         try {
-            const resp = await fetch(endpoint, { method: 'POST', body: formData });
-            if (resp.status === 413) {
-                alert('视频过大（413），请压缩/裁短后再提交');
-                return;
-            }
-            const result = await resp.json();
+            const result = await uploadAvatarTask(formData);
             if (result.code !== 0) { alert('提交失败: ' + result.msg); return; }
-
-            // 创建/编辑统一轮询任务进度（编辑模式由后端跳过基座重新生成）
+            showUploadProgress(100, '上传完成，任务已创建');
             startPolling(result.data.task_id);
         } catch (err) {
             console.error(err);
-            alert('提交发生网络错误');
+            document.getElementById('uploadStatusText').textContent = '上传失败';
+            alert('提交失败：' + (err && err.message ? err.message : '网络错误'));
         } finally {
             submitBtn.disabled = false;
             submitBtn.innerHTML = editingAvatarId
                 ? '<i class="bi bi-arrow-repeat me-2"></i>更新动作'
                 : '<i class="bi bi-magic me-2"></i>创建形象';
+            setTimeout(hideUploadProgress, 2000);
         }
     });
 
@@ -585,6 +869,11 @@
                 const result = await resp.json();
                 if (result.code !== 0) { stopPolling(); return; }
                 const t = result.data;
+                if (t.effective_params) {
+                    const p = t.effective_params;
+                    effectiveSummaryEl.textContent =
+                        `工作尺寸 ${p.work_width}×${p.work_height} / ${p.work_fps}fps · 模型 ${t.model_type} · 参数${p.auto_params ? '自动' : '自定义'}`;
+                }
                 bar.style.width = t.progress + '%';
                 bar.textContent = t.progress + '%';
                 text.textContent = t.progress + '%';
@@ -601,6 +890,7 @@
                         alert('形象创建成功！');
                     }
                     loadAvatars();
+                    void loadStorageInfo();
                 } else if (t.status === 'failed') {
                     stopPolling();
                     alert('创建失败: ' + (t.error_msg || '未知错误'));
@@ -697,6 +987,10 @@
             videoPlayer.removeAttribute('src');
             videoFileInput.value = '';
             videoDuration = 0;
+            sourceMeta = null;
+            sourceMetaEl.classList.add('d-none');
+            effectiveSummaryEl.textContent = '';
+            hideUploadProgress();
             document.getElementById('durationLabel').textContent = '--:--';
 
             const submitBtn = document.getElementById('submitBtn');
@@ -718,8 +1012,38 @@
     }
 
     document.getElementById('refreshAvatarsBtn').addEventListener('click', loadAvatars);
+    modelSelect.addEventListener('change', applyModelParams);
+    workResolutionInput.addEventListener('change', updateSourceSummary);
+    autoParamsInput.addEventListener('change', setParamInputsDisabled);
+
+    // 模型帮助：悬停问号显示浮动说明，点按也可开关
+    let modelHelpTimer = null;
+    const modelHelpWrap = modelHelpBtn ? modelHelpBtn.parentElement : null;
+    if (modelHelpWrap) {
+        modelHelpWrap.addEventListener('mouseenter', () => {
+            clearTimeout(modelHelpTimer);
+            showModelHelp();
+        });
+        modelHelpWrap.addEventListener('mouseleave', () => {
+            modelHelpTimer = setTimeout(hideModelHelp, 200);
+        });
+        modelHelpBtn.addEventListener('click', (e) => {
+            e.preventDefault();
+            e.stopPropagation();
+            showModelHelp();
+        });
+        document.addEventListener('click', (e) => {
+            if (!modelHelpWrap.contains(e.target)) hideModelHelp();
+        });
+        document.addEventListener('keydown', (e) => {
+            if (e.key === 'Escape') hideModelHelp();
+        });
+    }
 
     // 初始加载
+    applyModelParams();
+    setParamInputsDisabled();
+    loadStorageInfo();
     loadAvatars();
 </script>
 

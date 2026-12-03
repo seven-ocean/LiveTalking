@@ -78,6 +78,14 @@ class StubWorker:
     async def warmup(self, request):
         return web.json_response({'code': 0, 'msg': 'ok'})
 
+    async def avatar_task(self, request):
+        """大上传转发测试：按块读完并回传字节数（不解析 multipart）。"""
+        received = 0
+        async for chunk in request.content.iter_chunked(65536):
+            received += len(chunk)
+        return web.json_response({'code': 0, 'msg': 'ok',
+                                  'data': {'received': received}})
+
     async def health(self, request):
         return web.json_response({'code': 0, 'msg': 'ok',
                                   'data': {'sessions': len(self.sessions)}})
@@ -104,6 +112,7 @@ def main():
     app.router.add_post('/is_speaking', stub.is_speaking)
     app.router.add_post('/stop_session', stub.stop_session)
     app.router.add_post('/warmup', stub.warmup)
+    app.router.add_post('/api/avatar/task', stub.avatar_task)
     app.router.add_get('/health', stub.health)
     app.router.add_get('/sess/{sid}/hits', stub.hits)
     app.router.add_route('*', '/{tail:.*}', stub.not_found)

@@ -34,6 +34,36 @@ python3 -m py_compile server/sdp_sanitize.py server/rtc_manager.py
 python3 tests/test_sdp_sanitize.py
 ```
 
+## 形象创建（avatar-studio）
+
+- **网关不能整包读 avatar 上传**：`gpu_lb.dispatch` 只对会话级 POST（`/human`、`/humanaudio`、
+  `/set_audiotype`、`/record`、`/interrupt_talk`、`/is_speaking`、`/stop_session`）读 body 嗅探
+  sessionid；`/api/avatar/*` 必须跳过。大 body（>32MB 或未知长度）走
+  `_forward_stream_upload` 流式转发，不能 `request.read()` 进内存。
+- 上传上限：前后端/网关/nginx 统一 16GB；前端不再用 200MB/5GB 之类的硬限制。
+- 源视频归一化：`server/video_preprocess.py` 用 PyAV 探测、runtime ffmpeg 转码；
+  默认长边 1920 / 25fps，`work_resolution=source` 才保留 4K（仍统一 25fps）。
+  运行时按 25fps 播放，源视频 30/60fps 必须先归一化，否则动作变慢/时长不一致。
+- 参数：Wav2Lip `img_size` 固定 256；`wav2lip_96` 固定 96；`wav2lip_384` 固定 384；MuseTalk 内部固定 resize 256。
+  自动参数（`auto_params=true`）按工作分辨率算 `face_det_batch_size`/`pads`/`extra_margin`；
+  动作帧必须与基座同尺寸（`avatar.json` 的 `work_width/work_height`）。
+- `wav2lip_384`（实验）：独立模型类型，`img_size=384`，权重
+  `models/wav2lip/wav2lip384.pth`（507 key，SAM + conv_384），模块
+  `avatars/wav2lip_384_avatar.py`；优先 ONNX `models/onnx/wav2lip/wav2lip384.onnx`
+  + MACAExecutionProvider(MRT)，失败回退 PyTorch。MACA 的 SAM ReduceMax 在 batch>=2
+  会崩，384 固定 batch=1；不覆盖/不影响现有 `wav2lip`。
+- 工作台 `web/avatar-studio.html` 会按工作分辨率给出模型大小建议并可一键采用：
+  720p 远景 → `wav2lip_96`（96×96），1080p 中景 → `wav2lip`（256×256），
+  4K/近景 → `wav2lip_384`（384×384）。
+- `wav2lip_96`（720p/远景）：独立模型类型，`img_size=96`，标准 Wav2Lip GAN 96 权重
+  `models/wav2lip/wav2lip96.pth`（352 key），模块 `avatars/wav2lip_96_avatar.py`；
+  优先 ONNX `models/onnx/wav2lip/wav2lip96.onnx` + MACAExecutionProvider(MRT)，
+  失败回退 PyTorch。适合 720p 全身/远景、小人脸；96 ONNX 在 batch 16 正常，不覆盖/不影响
+  现有 `wav2lip`/`wav2lip_384`。
+- 内存保护：`AVATAR_MAX_BASE_MEMORY_GB`（默认 6）按基座+动作帧估算，超限拒绝并提示缩短视频/
+  标记更短讲解片段/切 1080p；`load_avatar` 仍会把 full_imgs/face_imgs 全读入内存。
+- `data/tmp` 上传/归一化文件在任务结束后清理；超过 24h 的残留由 `cleanup_stale_tmp()` 清理。
+
 ## SDP 不变量（非常重要）
 
 - `server/sdp_sanitize.py` 必须保持纯 Python、无 aiortc 依赖，方便单测。

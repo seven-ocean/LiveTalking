@@ -226,6 +226,12 @@
     // 提交任务
     taskForm.addEventListener('submit', async (e) => {
         e.preventDefault();
+        const fileInput = taskForm.querySelector('input[name="video_file"]');
+        const file = fileInput && fileInput.files ? fileInput.files[0] : null;
+        if (file && file.size > 16 * 1024 * 1024 * 1024) {
+            alert('视频超过 16GB，请压缩/裁短后再提交');
+            return;
+        }
         submitBtn.disabled = true;
         submitBtn.innerHTML = '<span class="spinner-border spinner-border-sm me-2"></span>正在上传并创建任务...';
 
@@ -236,6 +242,10 @@
                 method: 'POST',
                 body: formData
             });
+            if (response.status === 413) {
+                alert('视频过大（413），请确认服务端已允许大文件转发，或压缩/裁短后再提交');
+                return;
+            }
             const result = await response.json();
 
             if (result.code === 0) {

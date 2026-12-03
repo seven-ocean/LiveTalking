@@ -18,19 +18,26 @@ def osmakedirs(path_list):
     for path in path_list:
         os.makedirs(path) if not os.path.exists(path) else None
 
-def video2imgs(vid_path, save_path, ext = '.png',cut_frame = 10000000):
+def video2imgs(vid_path, save_path, ext='.png', cut_frame=10000000,
+               progress_callback=None, progress_start=5, progress_end=20):
     cap = cv2.VideoCapture(vid_path)
+    total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
     count = 0
-    while True:
-        if count > cut_frame:
-            break
-        ret, frame = cap.read()
-        if ret:
+    try:
+        while True:
+            if count > cut_frame:
+                break
+            ret, frame = cap.read()
+            if not ret:
+                break
             cv2.putText(frame, "zl-talking", (10, 20), cv2.FONT_HERSHEY_SIMPLEX, 0.3, (128,128,128), 1)
             cv2.imwrite(f"{save_path}/{count:08d}.png", frame)
             count += 1
-        else:
-            break
+            if progress_callback and total > 0 and count % 10 == 0:
+                progress_callback(progress_start + int((progress_end - progress_start) * count / total))
+    finally:
+        cap.release()
+    return count
 
 def read_imgs(img_list):
     frames = []
@@ -73,7 +80,8 @@ def generate_avatar(video_path, avatar_id, save_path='./data/avatars', img_size=
     if progress_callback: progress_callback(5)
 
     print(f"正在处理视频: {video_path}")
-    video2imgs(video_path, full_imgs_path, ext='png')
+    video2imgs(video_path, full_imgs_path, ext='png',
+               progress_callback=progress_callback, progress_start=5, progress_end=20)
 
     if progress_callback: progress_callback(20)
 

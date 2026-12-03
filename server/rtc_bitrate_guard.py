@@ -98,8 +98,9 @@ def _install_h264() -> None:
             )
             maxrate = max(1, int(cap * max(1.0, maxrate_factor)))
             bufsize = max(1, int(cap * max(0.05, bufsize_ms / 1000.0)))
+            is_4k = frame.width * frame.height >= 6_000_000
             rebuild_ratio = max(
-                0.1, _env_float("ZL_WEBRTC_RC_REBUILD_RATIO", 0.25))
+                0.1, _env_float("ZL_WEBRTC_RC_REBUILD_RATIO", 0.5 if is_4k else 0.25))
 
             need_rebuild = (
                 self.codec is None
@@ -121,12 +122,14 @@ def _install_h264() -> None:
                 codec.framerate = fractions.Fraction(_h264.MAX_FRAME_RATE, 1)
                 codec.time_base = fractions.Fraction(1, _h264.MAX_FRAME_RATE)
                 codec.options = {
-                    "level": "31",
+                    "level": "5.1" if is_4k else "31",
                     "tune": "zerolatency",
                     "maxrate": str(maxrate),
                     "bufsize": str(bufsize),
                 }
-                codec.profile = "Baseline"
+                if is_4k:
+                    codec.options["preset"] = os.environ.get("ZL_WEBRTC_RC_PRESET", "veryfast")
+                codec.profile = "High" if is_4k else "Baseline"
                 previous = self.codec
                 self.codec = codec
                 self.buffer_data = b""

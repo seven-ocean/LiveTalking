@@ -80,9 +80,11 @@ global_avatars = {} # avatar_id: payload
 # ─── 模型运行时（单进程多模型）────────────────────────────────────
 # 模型名 -> 插件模块（从 main() 内提升到模块级，供懒加载复用）
 _AVATAR_MODULES = {
-    'musetalk':   'avatars.musetalk_avatar',
-    'wav2lip':    'avatars.wav2lip_avatar',
-    'ultralight': 'avatars.ultralight_avatar',
+    'musetalk':     'avatars.musetalk_avatar',
+    'wav2lip':      'avatars.wav2lip_avatar',
+    'wav2lip_96':   'avatars.wav2lip_96_avatar',
+    'wav2lip_384':  'avatars.wav2lip_384_avatar',
+    'ultralight':   'avatars.ultralight_avatar',
 }
 # 已就绪的模型运行时：model_name -> {"model": <weights>, "load_avatar": fn}
 _model_runtimes: Dict[str, dict] = {}
@@ -177,6 +179,10 @@ def _resolve_onnx_paths(model_name: str, opt):
             vae_path = './models/onnx/musetalk/vae_decoder.onnx'
         elif model_name == 'wav2lip':
             onnx_path = './models/onnx/wav2lip/wav2lip.onnx'
+        elif model_name == 'wav2lip_96':
+            onnx_path = './models/onnx/wav2lip/wav2lip96.onnx'
+        elif model_name == 'wav2lip_384':
+            onnx_path = './models/onnx/wav2lip/wav2lip384.onnx'
     return onnx_path, vae_path
 
 def _load_model_weights(model_name: str, avatar_mod, opt):
@@ -190,6 +196,24 @@ def _load_model_weights(model_name: str, avatar_mod, opt):
         if getattr(opt, 'use_onnx', False):
             return avatar_mod.load_onnx_model(onnx_path)
         return avatar_mod.load_model("./models/wav2lip/wav2lip.pth")
+    if model_name == 'wav2lip_96':
+        # 96 标准模型优先 ONNX + MACA/MRT；失败回退 PyTorch
+        onnx_96 = './models/onnx/wav2lip/wav2lip96.onnx'
+        if os.path.exists(onnx_96):
+            try:
+                return avatar_mod.load_onnx_model(onnx_96)
+            except Exception as e:
+                logger.warning("[wav2lip_96] ONNX/MRT 加载失败，回退 PyTorch: %s", e)
+        return avatar_mod.load_model("./models/wav2lip/wav2lip96.pth")
+    if model_name == 'wav2lip_384':
+        # 384 优先走 ONNX + MACAExecutionProvider(MRT)；ONNX 不存在/加载失败再回退 PyTorch。
+        onnx_384 = './models/onnx/wav2lip/wav2lip384.onnx'
+        if os.path.exists(onnx_384):
+            try:
+                return avatar_mod.load_onnx_model(onnx_384)
+            except Exception as e:
+                logger.warning("[wav2lip_384] ONNX/MRT 加载失败，回退 PyTorch: %s", e)
+        return avatar_mod.load_model("./models/wav2lip/wav2lip384.pth")
     # ultralight
     return avatar_mod.load_model(opt)
 
@@ -309,7 +333,16 @@ def _release_other_models(keep_model: str) -> None:
 
 def _warmup_resolution(model_name: str) -> int:
     """warmup 分辨率由模型结构决定；--modelres 只做兼容提示，避免误设导致 warmup 失败。"""
-    expected = 256 if model_name == 'wav2lip' else 160 if model_name == 'ultralight' else getattr(opt, 'modelres', 192)
+    if model_name == 'wav2lip':
+        expected = 256
+    elif model_name == 'wav2lip_96':
+        expected = 96
+    elif model_name == 'wav2lip_384':
+        expected = 384
+    elif model_name == 'ultralight':
+        expected = 160
+    else:
+        expected = getattr(opt, 'modelres', 192)
     configured = getattr(opt, 'modelres', None)
     if configured and configured != expected:
         logger.warning(
@@ -335,9 +368,11 @@ def ensure_model_runtime(model_name: str) -> dict:
         logger.info("懒加载模型运行时: %s", model_name)
         weights = _load_model_weights(model_name, avatar_mod, opt)
         # warm_up 签名各模型不同；ultralight 的 warm_up 依赖形象数据，延后到 main() 处理（保持原行为）
-        if model_name == 'wav2lip':
+        if model_name in ('wav2lip', 'wav2lip_96', 'wav2lip_384'):
             # Wav2Lip 的 warmup 必须保留，不能跳过；只对 MuseTalk 做延迟 warmup
-            avatar_mod.warm_up(opt.batch_size, weights, _warmup_resolution('wav2lip'))
+            # 384/MRT 的 SAM ReduceMax 在 batch>=2 会崩，固定 batch=1；96 标准模型可 batch=16
+            _bs = 1 if model_name == 'wav2lip_384' else opt.batch_size
+            avatar_mod.warm_up(_bs, weights, _warmup_resolution(model_name))
         elif model_name == 'musetalk':
             # 跳过 warmup：MuseTalk 的 warmup 会一次性分配大块内存/显存，
             # 在 16GB sGPU 配额下会直接把进程打掉；首次真实请求再按需分配。
@@ -773,9 +808,9 @@ def build_avatar_session(sessionid:str, params:dict)->BaseAvatar:
             return default
 
     try:
-        max_bitrate = int(os.environ.get('ZL_WEBRTC_MAX_BITRATE', '8000000') or 8000000)
+        max_bitrate = int(os.environ.get('ZL_WEBRTC_MAX_BITRATE', '60000000') or 60000000)
     except (TypeError, ValueError):
-        max_bitrate = 8000000
+        max_bitrate = 60000000
     cli_bitrate_kbps = _override_int('webrtc_bitrate', 0)
     if cli_bitrate_kbps > 0:
         bitrate = cli_bitrate_kbps * 1000
@@ -1110,7 +1145,7 @@ def main():
         rendthrd.start()
 
     #############################################################################
-    appasync = web.Application(client_max_size=1024**3*8)
+    appasync = web.Application(client_max_size=1024**3*16)
     appasync["llm_response"] = llm_response
     appasync["opt"] = opt
     appasync["rtc_manager"] = rtc_manager

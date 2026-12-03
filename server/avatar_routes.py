@@ -1,9 +1,31 @@
 import os
 import json
+import shutil
 import uuid
 from aiohttp import web
 from server.task_manager import task_manager
 from utils.logger import logger
+
+
+def _as_bool(value, default=False):
+    if value is None:
+        return default
+    if isinstance(value, bool):
+        return value
+    return str(value).strip().lower() in ("1", "true", "yes", "on")
+
+
+def _cleanup_temp_video(video_path):
+    """只清理 data/tmp 下的上传临时文件，绝不碰 data/avatars 或外部路径。"""
+    if not video_path:
+        return
+    try:
+        temp_root = os.path.abspath("./data/tmp")
+        target = os.path.abspath(video_path)
+        if os.path.commonpath([temp_root, target]) == temp_root and os.path.isfile(target):
+            os.remove(target)
+    except (OSError, ValueError):
+        pass
 
 def json_ok(data=None):
     body = {"code": 0, "msg": "ok"}
@@ -26,6 +48,7 @@ async def create_avatar_task(request):
     Parameters: model, avatar_id, video_file (upload), video_path (local), ...
     """
     try:
+        temp_upload = None
         if request.content_type == 'multipart/form-data':
             reader = await request.multipart()
             params = {}
@@ -40,7 +63,19 @@ async def create_avatar_task(request):
                     filename = part.filename
                     temp_dir = os.path.abspath('./data/tmp')
                     os.makedirs(temp_dir, exist_ok=True)
+                    # 上传前先确认磁盘能容纳“源视频 + 归一化 + 帧序列”的基本空间
+                    length = request.content_length or 0
+                    try:
+                        free = shutil.disk_usage(temp_dir).free
+                    except OSError:
+                        free = 0
+                    if length and free and length + max(2 * 1024 ** 3, int(length * 0.5)) > free:
+                        return json_error(
+                            f"本机剩余磁盘不足：视频约 {length / 1024 ** 3:.1f}GB，"
+                            f"可用 {free / 1024 ** 3:.1f}GB，请清理空间或压缩后再上传"
+                        )
                     video_path = os.path.join(temp_dir, f"{uuid.uuid4()}_{filename}")
+                    temp_upload = video_path
                     with open(video_path, 'wb') as f:
                         while True:
                             chunk = await part.read_chunk()
@@ -56,19 +91,23 @@ async def create_avatar_task(request):
         else:
             params = await request.json()
 
+        def _fail(msg, code=-1):
+            _cleanup_temp_video(temp_upload)
+            return json_error(msg, code=code)
+
         model_type = params.get('model')
         avatar_id = params.get('avatar_id')
 
         if not model_type or not avatar_id:
-            return json_error("model and avatar_id are required")
+            return _fail("model and avatar_id are required")
 
         if avatar_id.endswith('_reply'):
-            return json_error("avatar_id 不能以 _reply 结尾（该后缀为讲解子形象保留）")
+            return _fail("avatar_id 不能以 _reply 结尾（该后缀为讲解子形象保留）")
 
         if 'video_path' not in params:
-            return json_error("video_file or video_path is required")
+            return _fail("video_file or video_path is required")
 
-        data_path = './data/avatars'
+        data_path = os.path.abspath('./data/avatars')
 
         video_path = params['video_path']
         if not os.path.isabs(video_path):
@@ -76,34 +115,72 @@ async def create_avatar_task(request):
 
         save_path = data_path
 
+        if not os.path.isfile(video_path):
+            return _fail(f"视频文件不存在: {video_path}")
+
+        # 源视频探测 + 自动参数：默认归一化到 1080p/25fps，wav2lip 的 img_size 固定 256
+        from server.video_preprocess import probe_video, estimate_base_memory
+        from server.avatar_params import resolve_avatar_params, base_frames_from_actions
+
+        try:
+            info = probe_video(video_path)
+        except Exception as e:
+            return _fail(f"无法读取视频信息: {e}")
+
+        auto_params = _as_bool(params.get('auto_params'), True)
+        effective = resolve_avatar_params(model_type, info, params, auto_params=auto_params)
+
+        actions_value = params.get('actions')
+        actions_obj = actions_value
+        if isinstance(actions_value, str) and actions_value.strip():
+            try:
+                actions_obj = json.loads(actions_value)
+            except json.JSONDecodeError:
+                return _fail("actions 不是合法 JSON")
+
+        skip_base = _as_bool(params.get('skip_base'), False)
+        base_exists = os.path.isdir(os.path.join(save_path, avatar_id, 'full_imgs'))
+        if not (skip_base and base_exists):
+            max_mem_gb = float(os.environ.get('AVATAR_MAX_BASE_MEMORY_GB', '6'))
+            frames = base_frames_from_actions(info, actions_obj)
+            mem = estimate_base_memory(frames, effective['work_width'], effective['work_height'])
+            if max_mem_gb > 0 and mem > max_mem_gb * 1024 ** 3:
+                return _fail(
+                    f"预计基座/动作帧常驻内存约 {mem / 1024 ** 3:.1f}GB，超过限制 {max_mem_gb:.1f}GB；"
+                    f"请缩短视频或讲解片段，或把工作分辨率改为 1080p（当前 {effective['work_resolution']}）"
+                )
+
         task_params = {
             "video_path": video_path,
             "save_path": save_path,
-            "img_size": int(params.get('img_size', 256)),
-            "nosmooth": params.get('nosmooth', 'false').lower() == 'true' if isinstance(params.get('nosmooth'), str) else params.get('nosmooth', False),
-            "bbox_shift": int(params.get('bbox_shift', 0)),
-            "extra_margin": int(params.get('extra_margin', 10)),
-            "parsing_mode": params.get('parsing_mode', 'jaw'),
-            "version": params.get('version', 'v15'),
-            "face_det_batch_size": int(params.get('face_det_batch_size', 4))
+            "img_size": effective['img_size'],
+            "nosmooth": effective['nosmooth'],
+            "bbox_shift": effective['bbox_shift'],
+            "extra_margin": effective['extra_margin'],
+            "parsing_mode": effective['parsing_mode'],
+            "version": effective['version'],
+            "face_det_batch_size": effective['face_det_batch_size'],
+            "pads": effective['pads'],
+            "effective_params": effective,
+            "source_info": info.to_dict(),
+            "requested_params": {
+                k: params.get(k) for k in (
+                    'img_size', 'pads', 'bbox_shift', 'extra_margin',
+                    'parsing_mode', 'version', 'face_det_batch_size',
+                    'work_resolution', 'auto_params',
+                ) if k in params
+            },
         }
 
         # 编辑模式：跳过基座重新生成，只重生成动作帧 + 讲解形象
         if params.get('skip_base') is not None:
-            sv = params.get('skip_base')
-            task_params['skip_base'] = sv.lower() in ('true', '1', 'yes') if isinstance(sv, str) else bool(sv)
+            task_params['skip_base'] = skip_base
 
         # 动作编排：形象命名 + 动作片段标记（{"idle": {"start": s, "end": e}, ...}）
         if params.get('name'):
             task_params['name'] = params['name']
-        if params.get('actions'):
-            task_params['actions'] = params['actions']
-
-        pads_str = params.get('pads', "0 10 0 0")
-        if isinstance(pads_str, str):
-            task_params['pads'] = [int(x) for x in pads_str.split()]
-        else:
-            task_params['pads'] = pads_str
+        if actions_value:
+            task_params['actions'] = actions_value
 
         task_id_input = params.get('task_id')
         notify_url = params.get('notifyurl')
@@ -113,6 +190,7 @@ async def create_avatar_task(request):
 
     except Exception as e:
         logger.exception("create_avatar_task error:")
+        _cleanup_temp_video(temp_upload)
         return json_error(str(e))
 
 async def get_avatar_task_status(request):
@@ -188,11 +266,16 @@ async def update_avatar_actions(request):
     """
     try:
         params, video_path = await _parse_request_parts(request)
+
+        def _fail(msg, code=-1):
+            _cleanup_temp_video(video_path)
+            return json_error(msg, code=code)
+
         avatar_id = _parse_avatar_id(params.get('avatar_id'))
         if not avatar_id:
-            return json_error("avatar_id is required")
+            return _fail("avatar_id is required")
         if 'actions' not in params:
-            return json_error("actions is required")
+            return _fail("actions is required")
 
         actions = params['actions']
         if isinstance(actions, str):
@@ -200,12 +283,30 @@ async def update_avatar_actions(request):
 
         video_path = params.get('video_path')
         if not video_path:
-            return json_error("video_file or video_path is required")
+            return _fail("video_file or video_path is required")
         if not os.path.isabs(video_path):
             video_path = os.path.join('./data/avatars', video_path)
 
-        from server.action_builder import build_avatar_actions
-        items = build_avatar_actions(avatar_id, video_path, actions, save_path='./data/avatars')
+        # 编辑动作时动作帧必须与已有基座同尺寸，否则运行中输出分辨率会跳变
+        meta_path = os.path.join('./data/avatars', avatar_id, 'avatar.json')
+        work_width = work_height = 0
+        if os.path.exists(meta_path):
+            try:
+                with open(meta_path, 'r', encoding='utf-8') as f:
+                    _meta = json.load(f)
+                work_width = int(_meta.get('work_width') or 0)
+                work_height = int(_meta.get('work_height') or 0)
+            except Exception:
+                work_width = work_height = 0
+
+        try:
+            from server.action_builder import build_avatar_actions
+            items = build_avatar_actions(
+                avatar_id, video_path, actions, save_path='./data/avatars',
+                target_width=work_width, target_height=work_height,
+            )
+        finally:
+            _cleanup_temp_video(video_path)
 
         # 同步更新形象元信息中的 actions 摘要（avatar.json 存在时）
         meta_file = os.path.join('./data/avatars', avatar_id, 'avatar.json')
@@ -222,6 +323,7 @@ async def update_avatar_actions(request):
         return json_ok(data={"avatar_id": avatar_id, "actions": items})
     except Exception as e:
         logger.exception("update_avatar_actions error:")
+        _cleanup_temp_video(locals().get('video_path'))
         return json_error(str(e))
 
 async def list_avatars(request):
@@ -321,6 +423,23 @@ async def get_avatar_detail(request):
         logger.exception("get_avatar_detail error:")
         return json_error(str(e))
 
+async def avatar_storage(request):
+    """GET /api/avatar/storage — 上传前给页面一个可用的磁盘空间提示。"""
+    try:
+        path = os.path.abspath('./data/tmp')
+        os.makedirs(path, exist_ok=True)
+        usage = shutil.disk_usage(path)
+        return json_ok(data={
+            "free": usage.free,
+            "total": usage.total,
+            # 页面按这个值提示；真正上传时后端还会再校验
+            "max_upload": max(0, int(usage.free * 0.6)),
+        })
+    except Exception as e:
+        logger.exception("avatar_storage error:")
+        return json_error(str(e))
+
+
 def setup_avatar_routes(app):
     app.router.add_post("/api/avatar/task", create_avatar_task)
     app.router.add_get("/api/avatar/task/{task_id}", get_avatar_task_status)
@@ -328,4 +447,5 @@ def setup_avatar_routes(app):
     app.router.add_get("/api/avatar/tasks", list_avatar_tasks)
     app.router.add_post("/api/avatar/actions", update_avatar_actions)
     app.router.add_get("/api/avatar/list", list_avatars)
+    app.router.add_get("/api/avatar/storage", avatar_storage)
     app.router.add_get("/api/avatar/{avatar_id}", get_avatar_detail)

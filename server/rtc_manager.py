@@ -31,7 +31,7 @@ try:
     from aiortc.codecs import vpx as _vpx
     _h264.DEFAULT_BITRATE = int(os.environ.get("ZL_WEBRTC_H264_BITRATE", "6000000"))
     _h264.MIN_BITRATE = int(os.environ.get("ZL_WEBRTC_H264_MIN_BITRATE", "4000000"))
-    _h264.MAX_BITRATE = int(os.environ.get("ZL_WEBRTC_H264_MAX_BITRATE", "12000000"))
+    _h264.MAX_BITRATE = int(os.environ.get("ZL_WEBRTC_H264_MAX_BITRATE", "60000000"))
     _vpx.DEFAULT_BITRATE = int(os.environ.get("ZL_WEBRTC_VP8_BITRATE", "4000000"))
     _vpx.MIN_BITRATE = int(os.environ.get("ZL_WEBRTC_VP8_MIN_BITRATE", "3000000"))
     _vpx.MAX_BITRATE = int(os.environ.get("ZL_WEBRTC_VP8_MAX_BITRATE", "8000000"))

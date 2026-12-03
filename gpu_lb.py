@@ -63,6 +63,17 @@ _HOP_BY_HOP = {
 # 单次业务转发总超时（worker 侧 /offer 自带 offer_timeout 兜底，此处只需给足余量）
 _CLIENT_TIMEOUT = aiohttp.ClientTimeout(total=180, connect=5)
 _HEALTH_TIMEOUT = aiohttp.ClientTimeout(total=10)
+# 大文件上传转发：不限制总时长，只限制连接/空闲读超时；避免 4K 源视频被 180s 总超时截断
+_UPLOAD_TIMEOUT = aiohttp.ClientTimeout(total=None, connect=10, sock_read=300)
+# 超过该体量（或 Content-Length 未知）的请求走流式转发，不再整包 read() 进内存
+_LARGE_BODY_BYTES = 32 * 1024 * 1024
+
+# 只有这些 POST 路由需要从 body 里提取 sessionid 做会话亲和；
+# /api/avatar/* 等大上传必须跳过 body 嗅探，否则 4K 源视频会被整包读取/100MB 限制拦截。
+_SESSION_POST_PATHS = frozenset({
+    '/human', '/humanaudio', '/set_audiotype', '/record',
+    '/interrupt_talk', '/is_speaking', '/stop_session',
+})
 
 # multipart/form-data 中提取 name="sessionid" 文本字段（仅 /humanaudio 路由用）
 _FORM_SID_RE = re.compile(rb'name="sessionid"\s*\r?\n\s*\r?\n\s*([^\r\n]+)')
@@ -146,6 +157,11 @@ def _extract_sessionid(raw: bytes) -> str:
     return ''
 
 
+def _should_extract_sessionid(path: str) -> bool:
+    """仅会话级 POST 路由需要读 body 提取 sessionid；大上传路由必须跳过。"""
+    return (path.rstrip('/') or '/') in _SESSION_POST_PATHS
+
+
 # ─── 运行时句柄与状态 ──────────────────────────────────────────────────────
 
 class Worker:
@@ -223,12 +239,38 @@ async def _exchange(w, method, url, headers, raw):
 
 
 async def _forward(w, request):
-    """整包转发（JSON/表单等中小体量请求）。"""
+    """转发请求：小 body 整包，大 body/未知长度走流式，避免 4K 上传整包进内存。"""
+    length = request.content_length
+    if request.method in ('POST', 'PUT', 'PATCH') and (length is None or length > _LARGE_BODY_BYTES):
+        return await _forward_stream_upload(w, request)
     raw = await request.read()
     url = _base_url(w) + request.rel_url.path
     if request.rel_url.query_string:
         url += '?' + request.rel_url.query_string
     return await _exchange(w, request.method, url, _req_headers(request), raw)
+
+
+async def _forward_stream_upload(w, request):
+    """流式转发大上传（multipart/octet-stream）：逐块读，网关内存占用恒定。"""
+    url = _base_url(w) + request.rel_url.path
+    if request.rel_url.query_string:
+        url += '?' + request.rel_url.query_string
+    try:
+        async with state.client.request(
+            request.method, url, headers=_req_headers(request),
+            data=request.content, timeout=_UPLOAD_TIMEOUT,
+        ) as resp:
+            body = await resp.read()
+            resp_headers = {}
+            for h in ('content-type', 'content-disposition'):
+                v = resp.headers.get(h)
+                if v:
+                    resp_headers[h] = v
+            return web.Response(status=resp.status, body=body, headers=resp_headers)
+    except Exception as e:
+        logger.error('LB: 流式转发上传 %s → worker gpu %s (port %d) 失败: %s',
+                     url, w.gpu_id, w.port, e)
+        return _json_err('backend worker (gpu %s) unavailable: %s' % (w.gpu_id, e), status=502)
 
 
 async def _forward_stream(w, request):
@@ -566,7 +608,10 @@ async def dispatch(request):
         return await _forward(state.workers[0], request)
 
     # ── 会话级路由（带 sessionid 的请求按映射转发，会话亲和）──────────────
-    sid = _extract_sessionid(await request.read()) if method == 'POST' else ''
+    # 只对会话级 POST 读 body；/api/avatar/* 等大上传不能在这里整包读。
+    sid = ''
+    if method == 'POST' and _should_extract_sessionid(path):
+        sid = _extract_sessionid(await request.read())
     if sid:
         w = state.route.get(sid)
         if w is not None:
@@ -630,8 +675,9 @@ async def _amain(opt):
             raise
 
         # 2) 构建网关 aiohttp 应用（与单实例保持一致的 body 上限与 CORS/鉴权）
+        # 4K/长视频形象源可能达到 GB 级；网关对 avatar 上传走流式转发，内存占用与文件大小无关。
         from server.auth import make_auth_middleware
-        app = web.Application(client_max_size=1024 ** 2 * 100,
+        app = web.Application(client_max_size=1024 ** 3 * 16,
                               middlewares=[_cors_middleware(), make_auth_middleware()])
         app.router.add_route('*', '/{tail:.*}', dispatch)
 

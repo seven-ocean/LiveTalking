@@ -163,6 +163,14 @@ def unit_tests():
        '从 multipart 表单提取 sessionid')
     ok(gpu_lb._extract_sessionid(b'') == '', '空 body 返回空')
 
+    # 大上传路由不能读 body 嗅探 sessionid
+    ok(gpu_lb._should_extract_sessionid('/human'), '/human 需要提取 sessionid')
+    ok(gpu_lb._should_extract_sessionid('/humanaudio'), '/humanaudio 需要提取 sessionid')
+    ok(not gpu_lb._should_extract_sessionid('/api/avatar/task'),
+       '/api/avatar/task 不能整包读 body')
+    ok(not gpu_lb._should_extract_sessionid('/api/avatar/actions'),
+       '/api/avatar/actions 不能整包读 body')
+
 
 # ─── B. Stub Worker 集成测试 ──────────────────────────────────────────────
 
@@ -222,6 +230,13 @@ async def scenario_least(sess, ports, max_per_gpu=2):
         route = data['route']
         ok(sorted(counts.values()) == [2, 2], '4 个会话被 least_session 平分: %s' % counts)
         ok(len(route) == 4, '路由表记录 4 个会话')
+
+        # 1.1) 大 body（>100MB）必须流式转发到 worker，不再被网关 100MB 限制/整包读取
+        big = b'x' * (101 * 1024 * 1024)
+        async with sess.post(m + '/api/avatar/task', data=big) as r:
+            st_big, body_big = r.status, await r.json()
+        ok(st_big == 200 and body_big.get('data', {}).get('received') == len(big),
+           '大上传完整转发到 worker（旧 100MB 限制会 413）: %s' % (body_big.get('data'),))
 
         # 2) 第 5 个 offer 被拒
         st, b = await _post_json(sess, m + '/offer', {'sdp': 'x', 'type': 'offer'})
