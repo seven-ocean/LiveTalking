@@ -34,12 +34,20 @@ def _mode():
 
 
 def enabled_for(face_size):
-    """auto：只对 384 人脸启用；all/on：所有 wav2lip 形象；off：保持整块硬贴。"""
+    """auto：只对 384 人脸启用；all/on：所有 wav2lip 形象；off：保持整块硬贴。
+
+    light：只对 256/96 的 2D Wav2Lip 做“脸轮廓羽化 + 色差”轻量掩码，
+    不加脖子/眼鼻孔/唇色 ring，用来消 720/1080 hard paste 的 bbox 硬接缝。
+    """
     mode = _mode()
     if mode in ("0", "off", "false", "no"):
         return False
     if mode in ("1", "on", "all", "true", "yes"):
         return True
+    if mode == "light":
+        return 0 < int(face_size or 0) <= 256
+    if mode in ("official", "official384", "face_stabilizer"):
+        return int(face_size or 0) >= 384
     return int(face_size or 0) >= 384
 
 
@@ -135,6 +143,54 @@ def _landmark_mask(pred_bgr):
     return mask, pts
 
 
+def _light_landmark_mask(pred_bgr):
+    """256/96 轻量掩码：只取 dlib 脸轮廓 + 羽化，不加脖子/眼鼻/唇色。
+
+    目标只是把 hard paste 的 bbox 硬接缝羽化掉；嘴型/颜色仍完全由 256 模型输出，
+    避免 4K 那套脖子扩展/挖孔在小脸上引入新的嘴周蒙版。
+    """
+    h, w = pred_bgr.shape[:2]
+    predictor = _predictor()
+    if predictor is None or not w or not h:
+        return None, None
+    import dlib
+
+    gray = cv2.cvtColor(pred_bgr, cv2.COLOR_BGR2GRAY)
+    with _LOCK:
+        shape = predictor(gray, dlib.rectangle(0, 0, w - 1, h - 1))
+    pts = np.array([[shape.part(k).x, shape.part(k).y] for k in range(68)], np.float32)
+    mask = np.zeros((h, w), np.uint8)
+    cv2.fillPoly(mask, [pts[0:17].astype(np.int32)], 255)
+    if not mask.any():
+        return None, None
+    mask = cv2.GaussianBlur(mask, (31, 31), 15)
+    return mask, pts
+
+
+def _face_contour_mask(pred_bgr):
+    """官方 `_wav2lip384/FaceStabilizer` 的脸轮廓 mask：只取 0..17，不加脖子/眼鼻。
+
+    官方 `margin=0.1` 在像素上是极小内缩，这里按 0 处理；`GaussianBlur(31,15)`。
+    相比我们的 neck-lower 扩展，mask 在脸轮廓处自然淡出，不会在 bbox 底边截断下巴。
+    """
+    h, w = pred_bgr.shape[:2]
+    predictor = _predictor()
+    if predictor is None or not w or not h:
+        return None, None
+    import dlib
+
+    gray = cv2.cvtColor(pred_bgr, cv2.COLOR_BGR2GRAY)
+    with _LOCK:
+        shape = predictor(gray, dlib.rectangle(0, 0, w - 1, h - 1))
+    pts = np.array([[shape.part(k).x, shape.part(k).y] for k in range(68)], np.float32)
+    mask = np.zeros((h, w), np.uint8)
+    cv2.fillPoly(mask, [pts[0:17].astype(np.int32)], 255)
+    if not mask.any():
+        return None, None
+    mask = cv2.GaussianBlur(mask, (31, 31), 15)
+    return mask, pts
+
+
 def _geometry_mask(h, w):
     """dlib 不可用时的兜底：下半脸椭圆 + 脖子梯形，仍保留下巴跟随。"""
     mask = np.zeros((h, w), np.uint8)
@@ -184,21 +240,40 @@ def _color_match(pred, orig, mask):
 
 
 def _lip_match(pred, orig, pts):
-    """嘴唇局部色差匹配：模型唇色比原帧暗，按嘴唇区域单独做 mean/std 对齐。
+    """嘴唇色差匹配：只碰唇皮肤，不碰嘴内/牙齿/唇周皮肤。
 
-    只作用于嘴唇多边形（dilate 0.08W 羽化）；可用 ZL_WAV2LIP_LIP_MATCH=0 关闭。
+    旧实现把 pts[48:68] 直接 fillPoly：外唇 48..59 和内唇 60..67 连成一个自交
+    多边形，统计里混入牙齿/口腔高光；张嘴时 mean/std 偏移会把唇色和唇周一起提亮，
+    出现白色光圈。现在改为：
+    - 外唇 48..59 减内唇 60..67（再膨胀）→ 只取唇皮肤 ring，排除牙齿/口腔；
+    - mean/std 只在 ring 上统计，std 比夹 0.9~1.15、色偏夹 ±15，避免高对比放大；
+    - 只在外唇 ring 内（收 3px + 小羽化）应用，默认强度 0.5。
+    可用 ZL_WAV2LIP_LIP_MATCH=0 关闭；ZL_WAV2LIP_LIP_MATCH_STRENGTH 调强度。
     """
     if os.environ.get("ZL_WAV2LIP_LIP_MATCH", "1").strip().lower() in ("0", "off", "false", "no"):
         return pred
-    h, w = pred.shape[:2]
-    lip = np.zeros((h, w), np.uint8)
-    cv2.fillPoly(lip, [pts[48:68].astype(np.int32)], 255)
-    core = lip > 0
-    if not core.any():
-        return pred
     try:
-        mo, so = cv2.meanStdDev(orig, mask=(core.astype(np.uint8) * 255))
-        mp, sp = cv2.meanStdDev(pred, mask=(core.astype(np.uint8) * 255))
+        strength = float(os.environ.get("ZL_WAV2LIP_LIP_MATCH_STRENGTH", "0.5") or 0.5)
+    except (TypeError, ValueError):
+        strength = 0.5
+    strength = min(1.0, max(0.0, strength))
+    if strength <= 0:
+        return pred
+
+    h, w = pred.shape[:2]
+    outer = np.zeros((h, w), np.uint8)
+    cv2.fillPoly(outer, [pts[48:60].astype(np.int32)], 255)
+    inner = np.zeros((h, w), np.uint8)
+    cv2.fillPoly(inner, [pts[60:68].astype(np.int32)], 255)
+    # 内唇再膨胀，确保牙齿/口腔/唇内侧阴影不进入统计
+    inner = cv2.dilate(inner, np.ones((7, 7), np.uint8))
+    ring = cv2.bitwise_and(outer, cv2.bitwise_not(inner))
+    if int(cv2.countNonZero(ring)) < 100:
+        return pred
+
+    try:
+        mo, so = cv2.meanStdDev(orig, mask=ring)
+        mp, sp = cv2.meanStdDev(pred, mask=ring)
     except cv2.error:
         return pred
     mo, so = mo.ravel(), np.maximum(so.ravel(), 1e-3)
@@ -206,13 +281,13 @@ def _lip_match(pred, orig, pts):
     adj = pred.copy()
     table = np.arange(256, dtype=np.float32)
     for c in range(3):
-        # std 比值夹在 0.7~1.4：避免 sp 很小（张嘴/牙齿高对比）时放大成黑块/白块
-        ratio = float(np.clip(so[c] / sp[c], 0.7, 1.4))
-        lut = np.clip((table - mp[c]) * ratio + mo[c], 0, 255).astype(np.uint8)
+        ratio = float(np.clip(so[c] / sp[c], 0.9, 1.15))
+        shift = float(np.clip(mo[c] - mp[c], -15.0, 15.0))
+        lut = np.clip((table - mp[c]) * ratio + mp[c] + shift, 0, 255).astype(np.uint8)
         adj[..., c] = cv2.LUT(pred[..., c], lut)
-    # 只调整嘴唇内部：向内收 2px + 小羽化，避免把唇色糊到嘴唇周围的皮肤上（白边）
-    inner = cv2.erode(lip, np.ones((5, 5), np.uint8))
-    feather = cv2.GaussianBlur(inner, (7, 7), 0).astype(np.float32) / 255.0
+    # 只在外唇 ring 内部收 3px + 小羽化；唇周皮肤 alpha=0，不会再出现白边/光圈
+    ring_inner = cv2.erode(ring, np.ones((3, 3), np.uint8))
+    feather = cv2.GaussianBlur(ring_inner, (5, 5), 0).astype(np.float32) / 255.0 * strength
     out = pred.astype(np.float32) * (1.0 - feather[..., None]) + adj.astype(np.float32) * feather[..., None]
     return np.clip(out, 0, 255).astype(np.uint8)
 
@@ -256,10 +331,17 @@ class MaskBlender:
         except (TypeError, ValueError):
             alpha = 1.0
         self.alpha = min(1.0, max(0.0, alpha))
+        self.light = _mode() == "light"
+        self.official = _mode() in ("official", "official384", "face_stabilizer")
         self._prev_mask = None
 
     def _build_mask(self, pred):
-        mask, pts = _landmark_mask(pred)
+        if self.official:
+            mask, pts = _face_contour_mask(pred)
+        elif self.light:
+            mask, pts = _light_landmark_mask(pred)
+        else:
+            mask, pts = _landmark_mask(pred)
         if mask is None:
             mask, pts = _geometry_mask(pred.shape[0], pred.shape[1]), None
         if self.alpha < 1.0 and self._prev_mask is not None:
@@ -279,7 +361,7 @@ class MaskBlender:
                 return None
             mask, pts = self._build_mask(pred)
             colored = _color_match(pred, orig, mask)
-            if pts is not None:
+            if pts is not None and not self.light and not self.official:
                 colored = _lip_match(colored, orig, pts)
                 colored = _add_detail(colored, orig, pts)
             alpha = mask.astype(np.float32) / 255.0

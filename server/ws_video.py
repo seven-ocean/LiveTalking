@@ -312,6 +312,24 @@ async def ws_video(request: web.Request) -> web.WebSocketResponse:
     if not own_session or _KEEP_WS_SESSION:
         session_manager.lease_session(sessionid)
 
+    def _release_early_resources() -> None:
+        try:
+            if own_session and not _KEEP_WS_SESSION:
+                session_manager.stop_session(sessionid)
+                session_manager.remove_session(sessionid)
+            session_manager.force_release(sessionid)
+        except Exception:
+            logger.debug("ws_video: early cleanup session failed", exc_info=True)
+        try:
+            player.release_worker()
+        except Exception:
+            logger.debug("ws_video: early cleanup worker failed", exc_info=True)
+
+    def _early_cleanup(stage: str) -> None:
+        """主循环 try/finally 之前的异常：释放租约/自有会话，避免把容量锁死。"""
+        logger.exception("ws_video: %s failed sessionid=%s", stage, sessionid)
+        _release_early_resources()
+
     # 直接读 WS 专属帧源（push_video/push_audio 额外复制的那一份），
     # 不再消费 aiortc 的轨道 —— 从根上避免两条通道互相抢帧。
     video_slot = player.ws_video_slot()
@@ -325,7 +343,11 @@ async def ws_video(request: web.Request) -> web.WebSocketResponse:
         logger.info("ws_video: 清空上一轮残留 视频%d 音频%d", _stale_v, _stale_a)
 
     ws = web.WebSocketResponse(heartbeat=30.0, max_msg_size=MAX_WS_MSG, autoping=True)
-    await ws.prepare(request)
+    try:
+        await ws.prepare(request)
+    except Exception:
+        _early_cleanup("prepare")
+        raise
     logger.info("ws_video: client connected, sessionid=%s reused=%s", sessionid, not own_session)
     session_manager.touch(sessionid)
 
@@ -389,18 +411,23 @@ async def ws_video(request: web.Request) -> web.WebSocketResponse:
     # ── 先取一帧确定分辨率（同时会拉起渲染线程），再发 ready ──
     first_frame = None
     _t0 = time.monotonic()
-    while time.monotonic() - _t0 < FIRST_FRAME_TIMEOUT:
-        _item = video_slot.pop()
-        _f, _seq = _item if isinstance(_item, tuple) else (_item, -1)
-        if _f is not None and _f.width and _f.height:
-            first_frame = _f
-            # 首帧会直接喂给编码器，视频「已发出」序号先推进到它
-            if _seq >= 0 and _seq > player.ws_video_sent_seq:
-                player.ws_video_sent_seq = _seq
-            break
-        if ws.closed:
-            return ws
-        await asyncio.sleep(0.01)
+    try:
+        while time.monotonic() - _t0 < FIRST_FRAME_TIMEOUT:
+            _item = video_slot.pop()
+            _f, _seq = (_item[0], _item[1]) if isinstance(_item, tuple) else (_item, -1)
+            if _f is not None and _f.width and _f.height:
+                first_frame = _f
+                # 首帧会直接喂给编码器，视频「已发出」序号先推进到它
+                if _seq >= 0 and _seq > player.ws_video_sent_seq:
+                    player.ws_video_sent_seq = _seq
+                break
+            if ws.closed:
+                _release_early_resources()
+                return ws
+            await asyncio.sleep(0.01)
+    except Exception:
+        _early_cleanup("first-frame probe")
+        raise
 
     if first_frame is not None:
         native_h, native_w = first_frame.height, first_frame.width
@@ -592,9 +619,13 @@ async def ws_video(request: web.Request) -> web.WebSocketResponse:
                     int(fw), int(fh), fps, JPEG_QUALITY, audio_rate)
 
     if h264 is None and first_frame is not None:
-        data = await asyncio.to_thread(encode_jpeg, first_frame)
-        if data:
-            await send_bytes(data)
+        try:
+            data = await asyncio.to_thread(encode_jpeg, first_frame)
+            if data:
+                await send_bytes(data)
+        except Exception:
+            _early_cleanup("initial jpeg")
+            raise
 
     async def pump_video() -> None:
         """从自己那条队列按 fps 节拍逐帧输出（彻底不碰 aiortc 的轨道）。

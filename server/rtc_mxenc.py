@@ -4,7 +4,7 @@
 aiortc 进程内用的是 PyAV/FFmpeg 6，没有 `h264_mxenc`（厂商 ffmpeg 是 FFmpeg 4.x），
 所以这里用独立 ffmpeg 子进程编码，再把 Annex-B NAL 交给 aiortc 的 RTP 打包逻辑。
 
-- 4K（>=5MP）帧走 VPU；1080p/720p 继续用原 libx264，避免改动小分辨率链路；
+- 全分辨率（720p/1080p/4K）走 VPU；厂商 ffmpeg 不可用时回退 libx264；
 - 目标码率变化 >10% 或强制关键帧时重启编码器（VPU 无运行时改码率接口）；
 - 编码器有约 2 帧硬件延迟：前几帧返回空包，时间戳按输入 FIFO 对齐。
 
@@ -19,6 +19,7 @@ import queue
 import subprocess
 import threading
 import time
+import weakref
 
 import av
 import cv2
@@ -30,6 +31,23 @@ from utils.logger import logger
 
 _MX_THRESHOLD_PIXELS = 5_000_000
 _installed = False
+# aiortc 的 RTCRtpSender 在 RTP 任务结束时把 __encoder 置空但不调用 close()，
+# 之后 _close_pc_encoders 就找不到它了（reader 线程还持有 self，__del__ 也不会跑）。
+# 用弱引用登记所有活动编码器，按 player 关闭，避免 zl-rtc-mxenc 残留。
+_LIVE_ENCODERS = weakref.WeakSet()
+
+
+def close_encoders_for_player(player) -> None:
+    """关闭属于该 HumanPlayer 的全部 VPU 编码子进程（幂等）。"""
+    if player is None:
+        return
+    for enc in list(_LIVE_ENCODERS):
+        if getattr(enc, "_zl_player", None) is not player:
+            continue
+        try:
+            enc.close()
+        except Exception:
+            logger.debug("[webrtc] close player encoder failed", exc_info=True)
 
 
 def _rtc_mxenc_bin() -> str:
@@ -46,6 +64,7 @@ class ZLMXEncH264Encoder(_h264.H264Encoder):
 
     def __init__(self) -> None:
         super().__init__()
+        _LIVE_ENCODERS.add(self)
         self.__target_bitrate = int(_h264.DEFAULT_BITRATE)
         self._mx_lock = threading.RLock()
         self._mx_proc = None
@@ -207,22 +226,30 @@ class ZLMXEncH264Encoder(_h264.H264Encoder):
                 st["buf"] = st["buf"][j:]
                 if not nal:
                     continue
-                nal_type = nal[0] & 0x1F
-                if nal_type in (7, 8):
-                    st["nals"].append(nal)
-                elif nal_type in (1, 5):
-                    try:
-                        first = _first_mb_in_slice(nal)
-                    except Exception:
-                        first = 0
-                    if first == 0:
-                        self._flush_au()
-                    st["nals"].append(nal)
-                    st["has_vcl"] = True
-                    if nal_type == 5:
-                        st["key"] = True
-                else:
-                    st["nals"].append(nal)
+                self._on_nal(nal)
+
+    def _on_nal(self, nal: bytes) -> None:
+        st = self._mx_state
+        nal_type = nal[0] & 0x1F
+        if nal_type in (7, 8):
+            # SPS/PPS 属于紧随其后的 IDR/AU：先把上一帧收掉，不能挂到它的 P AU 上，
+            # 否则首个 IDR 没有解码参数，旧版 Chromium（Electron 25）会一直等首帧。
+            if st["has_vcl"]:
+                self._flush_au()
+            st["nals"].append(nal)
+        elif nal_type in (1, 5):
+            try:
+                first = _first_mb_in_slice(nal)
+            except Exception:
+                first = 0
+            if first == 0 and st["has_vcl"]:
+                self._flush_au()
+            st["nals"].append(nal)
+            st["has_vcl"] = True
+            if nal_type == 5:
+                st["key"] = True
+        else:
+            st["nals"].append(nal)
 
     def _ensure_mx(self, width: int, height: int, bitrate: int) -> None:
         proc = self._mx_proc

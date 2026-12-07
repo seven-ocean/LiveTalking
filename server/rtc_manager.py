@@ -50,9 +50,9 @@ except ImportError:  # direct script execution
 install_bitrate_guard()
 
 try:
-    from server.rtc_mxenc import install_mxenc_encoder
+    from server.rtc_mxenc import close_encoders_for_player, install_mxenc_encoder
 except ImportError:  # direct script execution
-    from rtc_mxenc import install_mxenc_encoder
+    from rtc_mxenc import close_encoders_for_player, install_mxenc_encoder
 install_mxenc_encoder()
 
 from utils.logger import logger, get_webrtc_logger
@@ -160,7 +160,12 @@ def _force_target_bitrate(enc, bps: int) -> bool:
 
 
 def _close_pc_encoders(pc) -> None:
-    """关掉该 PC 上的自定义编码器子进程（ZLMXEncH264Encoder.close）。"""
+    """关掉该 PC 上的自定义编码器子进程（ZLMXEncH264Encoder.close）。
+
+    aiortc 在 RTP 任务结束时会把 sender.__encoder 置空，单靠 senders 拿不到实例；
+    这里再按 pc 绑定的 player 从编码器登记表里兜底关闭，避免 ffmpeg 残留。
+    """
+    close_encoders_for_player(getattr(pc, "_zl_player", None))
     try:
         senders = pc.getSenders()
     except Exception:
@@ -238,7 +243,7 @@ async def _apply_video_bitrate(player) -> None:
     """把会话画质档位的码率下发给 H264 编码器（编码器在第一帧才创建）。"""
     bitrate = int(getattr(player, 'video_bitrate', 0) or 0)
     sender = getattr(player, 'video_sender', None)
-    if not sender or bitrate <= 0:
+    if not sender:
         return
     forced = int(getattr(player, '_zl_force_cap', 0) or 0)
     if forced > 0:
@@ -257,6 +262,8 @@ async def _apply_video_bitrate(player) -> None:
                 enc._zl_bufsize_ms = float(
                     getattr(player, 'webrtc_bufsize_ms', 0) or 200)
                 enc._zl_player = player
+                if bitrate <= 0:
+                    return
                 enc.target_bitrate = bitrate
                 player.vcap = cap_bps
                 logger.info(
@@ -758,6 +765,7 @@ class RTCManager:
             # 添加发送轨道
             from server.webrtc import HumanPlayer
             player = HumanPlayer(avatar_session)
+            pc._zl_player = player
             pc.addTrack(player.audio)
             # 音频优先诊断/降载开关：ZL_WEBRTC_VIDEO=0 时不发视频轨，
             # 用来验证「TCP 上视频把音频顶住」这类 HOL 阻塞问题。

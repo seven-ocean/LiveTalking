@@ -149,22 +149,30 @@ def load_avatar(avatar_id):
     avatar_path = f"./data/avatars/{avatar_id}"
     full_imgs_path = f"{avatar_path}/full_imgs" 
     face_imgs_path = f"{avatar_path}/face_imgs" 
-    coords_path = f"{avatar_path}/coords.pkl"
 
     # 4K 形象用 384 人脸：face_imgs_384 存在且 avatar.json 指定 wav2lip_384 时优先
+    _using_384 = False
     try:
         with open(os.path.join(avatar_path, "avatar.json"), "r", encoding="utf-8") as f:
             _meta = json.load(f) or {}
         _face_384 = os.path.join(avatar_path, "face_imgs_384")
         if _meta.get("model") == "wav2lip_384" and os.path.isdir(_face_384):
             face_imgs_path = _face_384
+            _using_384 = True
     except Exception:
         pass
 
     # 4K 全帧序列不能常驻内存：按需解码 + 小缓存（见 server/avatar_frames.py）
     from server.avatar_frames import coords_path_for, open_frame_store
 
-    with open(coords_path_for(avatar_path), 'rb') as f:
+    coords_path = coords_path_for(avatar_path)
+    if _using_384:
+        # 官方 384 的 face_imgs_384 是 pads=0 的 tight crop，贴回也必须用同一套
+        # tight 坐标；否则模型输出会被拉伸/错位到旧的 256 padded 框里。
+        coords_384 = os.path.join(avatar_path, "coords_384.pkl")
+        if os.path.exists(coords_384):
+            coords_path = coords_384
+    with open(coords_path, 'rb') as f:
         coord_list_cycle = pickle.load(f)
     input_img_list = glob.glob(os.path.join(full_imgs_path, '*.[jpJP][pnPN]*[gG]'))
     input_img_list = sorted(input_img_list, key=lambda x: int(os.path.splitext(os.path.basename(x))[0]))

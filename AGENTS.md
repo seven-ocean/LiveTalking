@@ -55,6 +55,10 @@ python3 tests/test_sdp_sanitize.py
   底部收边放在 `GaussianBlur` **之后**，fade 自适应（`min(13, max(2, h - chin_y))`）避免把贴近底边的下巴压掉；
   同时挖掉双眼/眉毛孔（保留原眼）并把原帧高频纹理回填到脸颊/下颌外侧（避开嘴和下巴），
   解决模型输出无皮肤纹理导致的“脸颊糊/贴图感”（实测脸颊 Laplacian 4–7 → 12–13）。
+  唇色匹配 `_lip_match` 只允许在「外唇 48..59 减内唇 60..67（再膨胀）」的 ring 上做
+  mean/std（std 比夹 0.9~1.15、色偏夹 ±15、strength 默认 0.5，只在外唇内收 3px 羽化）；
+  **禁止**用 `pts[48:68]` 整块 fillPoly：外唇+内唇会连成自交多边形，把牙齿/口腔高光算进统计，
+  张嘴时 LUT 会把唇色和唇周皮肤一起提亮成白圈（用户反馈的“嘴唇周围白色背景光”）。
   **不要**改成“只取下巴弧 6..11”的脖子多边形——那会改变下巴 ROI 的掩码（实测逐像素差 181–212），
   有下巴变形风险；现在的窗口方案下巴 ROI 差值为 0。
   掩码外保留原帧，解决背景框/头发马赛克/脖子硬接；**不能只用嘴部掩码或与 diff 相交**，
@@ -86,8 +90,10 @@ python3 tests/test_sdp_sanitize.py
   贴回走脸轮廓+脖子掩码（`avatars/face_mask.py`），掩码外保留 4K 原帧。
   需要回退 256 时 `scripts/migrate_avatar_runtime.py --faces-256` 显式切回 `wav2lip`。
   1080p/720p 继续 256/96；`ZL_WAV2LIP_MASK=auto|off|all` 控制掩码范围。
-- 4K 编码：WS/WebRTC 4K 走 MetaX C500 VPU `h264_mxenc`（`ZL_H264_ENCODER=auto|libx264|h264_mxenc`、
-  `ZL_WEBRTC_ENCODER=auto|libx264|h264_mxenc`）；厂商 ffmpeg 需要
+- 编码：WS/WebRTC 全分辨率（720p/1080p/4K）走 MetaX C500 VPU `h264_mxenc`
+  （`ZL_H264_ENCODER=auto|libx264|h264_mxenc`、`ZL_WEBRTC_ENCODER=auto|libx264|h264_mxenc`），
+  厂商 ffmpeg 缺失/启动失败时回退 libx264；SPS/PPS 必须与 IDR 放在同一个 AU（否则 Electron 25 等旧
+  Chromium 拿不到首帧参数，表现为「等待首帧画面」）；厂商 ffmpeg 需要
   `runtime/lib/libxcb-shape.so.0` 和 `/opt/maca` 的 `LD_LIBRARY_PATH`。
   4K H.264 目标 37Mbps / 最低 18Mbps，1080p 8Mbps / 最低 4Mbps。
 - ffmpeg 进程名：`runtime/bin/` 下 `zl-ws-x264` / `zl-ws-mxenc` / `zl-rtc-mxenc` /

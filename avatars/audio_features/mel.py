@@ -19,6 +19,7 @@
 #  迁移自 lipasr.py
 #
 
+import os
 import time
 import torch
 import numpy as np
@@ -64,4 +65,52 @@ class MelASR(BaseASR):
         self.feat_queue.put(mel_chunks)
         
         # discard the old part to save memory
+        self.frames = self.frames[-(self.stride_left_size + self.stride_right_size):]
+
+
+class MelASR384(MelASR):
+    """官方 `_wav2lip384/inference.py` 的 mel 预处理。
+
+    与 256 版 `MelASR` 的差异（官方 384 权重按这个训练/推理）：
+    - mel 乘 `mel_scaling_factor`（官方硬编码 1.25，增大张口幅度）；
+    - mel chunk 以当前帧为中心取 T=5 窗口（官方 `(i-(T-1)//2)*80/fps`），
+      比 256 的 l/r 上下文窗口提前 2 帧，避免 384 口型整体慢半拍。
+    """
+
+    def __init__(self, opt, parent=None):
+        super().__init__(opt, parent)
+        try:
+            self.mel_scaling_factor = float(
+                os.environ.get("ZL_WAV2LIP384_MEL_SCALE", "1.25") or 1.25
+            )
+        except (TypeError, ValueError):
+            self.mel_scaling_factor = 1.25
+
+    def run_step(self):
+        for _ in range(self.batch_size * 2):
+            audioframe = self.get_audio_frame()
+            self.frames.append(audioframe.data)
+            self.output_queue.put(audioframe)
+
+        if len(self.frames) <= self.stride_left_size + self.stride_right_size:
+            return
+
+        inputs = np.concatenate(self.frames)
+        mel = audio.melspectrogram(inputs) * self.mel_scaling_factor
+        # 官方 T=5 居中窗口：相对当前视频帧左移 2 帧。
+        # buffer 里新批第一帧前面有 stride_left_size 个 20ms 音频帧
+        # （= stride_left_size/2 个视频帧），所以 chunk 起点 = (l/2 - 2) 帧。
+        left = max(0.0, (self.stride_left_size / 2.0 - 2.0) * 80.0 / self.fps)
+        mel_idx_multiplier = 80.0 / self.fps
+        mel_step_size = 16
+        mel_chunks = []
+        i = 0
+        while i < (len(self.frames) - self.stride_left_size - self.stride_right_size) / 2:
+            start_idx = int(left + i * mel_idx_multiplier)
+            if start_idx + mel_step_size > len(mel[0]):
+                mel_chunks.append(mel[:, len(mel[0]) - mel_step_size:])
+            else:
+                mel_chunks.append(mel[:, start_idx:start_idx + mel_step_size])
+            i += 1
+        self.feat_queue.put(mel_chunks)
         self.frames = self.frames[-(self.stride_left_size + self.stride_right_size):]

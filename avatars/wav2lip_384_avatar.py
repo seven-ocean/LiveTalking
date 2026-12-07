@@ -75,8 +75,13 @@ class LipReal384(_LipReal):
         if want > 1 and not self._batch_selftest(want):
             want = 1
         self.batch_size = want
-        if getattr(self, "asr", None) is not None:
-            self.asr.batch_size = want
+        # 384 必须用官方 inference.py 的 mel 预处理（1.25 缩放 + 居中 T=5），
+        # 256 的 MelASR 会让 384 口型慢约 2 帧、张口幅度偏小，看起来“不像本人”。
+        from avatars.audio_features.mel import MelASR384
+
+        self.asr = MelASR384(opt, self)
+        self.asr.batch_size = want
+        self.asr.warm_up()
         logger.info("[wav2lip_384] batch_size=%d", want)
 
     def _batch_selftest(self, bs):

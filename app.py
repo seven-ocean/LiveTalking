@@ -1258,6 +1258,21 @@ def main():
         model = None
         load_avatar = None
         logger.info("延迟模型加载（进程级切换模式），等待首个请求")
+        # 延迟加载只用于让端口尽快恢复；启动参数里的目标形象仍需在后台先加载，
+        # 否则首个 /offer 会把 4K 冷加载（~8s 帧数据 + 模型/warmup）压在 20s 信令超时里，
+        # 客户端表现为「等待首帧画面」超时。这里与 HTTP 服务启动并行预热，不阻塞端口。
+        try:
+            import threading
+
+            threading.Thread(
+                target=_safe_load_avatar,
+                args=(opt.avatar_id,),
+                name="startup-avatar-prewarm",
+                daemon=True,
+            ).start()
+            logger.info("后台预热启动形象: %s", opt.avatar_id)
+        except Exception:
+            logger.exception("启动形象后台预热失败: %s", opt.avatar_id)
     else:
         rt = ensure_model_runtime(opt.model)
         model = rt["model"]                 # 兼容旧全局引用
