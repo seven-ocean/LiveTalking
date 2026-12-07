@@ -36,8 +36,12 @@ def video_encoder() -> str:
 
 
 def ffmpeg_bin(encoder: str = "") -> str:
+    root = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
     if encoder and encoder != "libx264":
         # 只有 MACA 自带的 ffmpeg 才有 h264_mxenc（VPUE 硬件编码器）
+        alias = os.path.join(root, "runtime", "bin", "zl-flv-push")
+        if os.path.isfile(alias):
+            return alias
         maca_ffmpeg = "/opt/maca/ffmpeg/bin/ffmpeg"
         if os.path.isfile(maca_ffmpeg):
             return maca_ffmpeg
@@ -48,7 +52,9 @@ def ffmpeg_bin(encoder: str = "") -> str:
     explicit = os.environ.get("FLV_FFMPEG_BIN", "")
     if explicit and os.path.isfile(explicit):
         return explicit
-    root = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
+    alias = os.path.join(root, "runtime", "bin", "zl-flv-x264")
+    if os.path.isfile(alias):
+        return alias
     bundled = os.path.join(root, "runtime", "bin", "ffmpeg")
     if os.path.isfile(bundled):
         return bundled

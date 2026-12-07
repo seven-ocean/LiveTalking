@@ -1,0 +1,291 @@
+# -*- coding: utf-8 -*-
+"""384 贴回的掩码混合。
+
+移植自 hyfevian/wav2lip384 `inference.py::FaceStabilizer.blend_frames`，并做两点生产化调整：
+
+1. dlib 68 点脸轮廓（0..17）之外，向下扩展 neck-lower 到 bbox 底边。
+   官方纯轮廓掩码在 4K 上会让下巴运动只剩硬贴的 ~83%，出现“嘴动下巴不动”；
+   加上向下扩展后实测 99.8%，与硬贴一致。
+2. 色差匹配用核心区 mean/std + 256 项 LUT，混合用 cv2.blendLinear；
+   官方逐通道 float 运算约 8.8ms，这里约 7.4ms（bbox 420x543）。
+   官方默认的全帧拉普拉斯平滑在 4K 上约 280ms/帧，不移植。
+
+掩码外一律保留原帧：头发、额头、耳朵、背景不会出现贴图框。
+"""
+
+import os
+import threading
+
+import cv2
+import numpy as np
+
+from utils.logger import logger
+
+_LOCK = threading.Lock()
+_PREDICTOR = None
+_PREDICTOR_ERROR = None
+_WARNED = False
+
+DEFAULT_PREDICTOR = "./models/dlib/shape_predictor_68_face_landmarks.dat"
+
+
+def _mode():
+    return (os.environ.get("ZL_WAV2LIP_MASK") or "auto").strip().lower()
+
+
+def enabled_for(face_size):
+    """auto：只对 384 人脸启用；all/on：所有 wav2lip 形象；off：保持整块硬贴。"""
+    mode = _mode()
+    if mode in ("0", "off", "false", "no"):
+        return False
+    if mode in ("1", "on", "all", "true", "yes"):
+        return True
+    return int(face_size or 0) >= 384
+
+
+def _predictor():
+    global _PREDICTOR, _PREDICTOR_ERROR
+    if _PREDICTOR is not None or _PREDICTOR_ERROR is not None:
+        return _PREDICTOR
+    with _LOCK:
+        if _PREDICTOR is not None or _PREDICTOR_ERROR is not None:
+            return _PREDICTOR
+        path = os.environ.get("ZL_DLIB_LANDMARKS") or DEFAULT_PREDICTOR
+        try:
+            import dlib
+
+            if not os.path.exists(path):
+                raise FileNotFoundError(path)
+            _PREDICTOR = dlib.shape_predictor(path)
+            logger.info("[face_mask] dlib 68 点模型已加载: %s", path)
+        except Exception as exc:  # noqa: BLE001
+            _PREDICTOR_ERROR = str(exc)
+            logger.warning("[face_mask] dlib 不可用，掩码降级为几何形状: %s", exc)
+    return _PREDICTOR
+
+
+def _landmark_mask(pred_bgr):
+    """脸轮廓 + 脖子扩展 + 底角窗口 + 眼睛孔。返回 (uint8 掩码, 68 点) 或 (None, None)。"""
+    h, w = pred_bgr.shape[:2]
+    predictor = _predictor()
+    if predictor is None or not w or not h:
+        return None, None
+
+    import dlib
+
+    gray = cv2.cvtColor(pred_bgr, cv2.COLOR_BGR2GRAY)
+    with _LOCK:
+        shape = predictor(gray, dlib.rectangle(0, 0, w - 1, h - 1))
+    pts = np.array([[shape.part(k).x, shape.part(k).y] for k in range(68)], np.float32)
+
+    base = np.zeros((h, w), np.uint8)
+    cv2.fillPoly(base, [pts[0:17].astype(np.int32)], 255)
+    if not base.any():
+        return None, None
+
+    # neck-lower：jaw 有像素的列，从下巴往下填到 bbox 底边。
+    neck = np.maximum.accumulate(base, axis=0)
+    chin_y = int(pts[8][1])
+    neck[: max(0, chin_y - 2)] = 0
+    mask = np.maximum(base, neck)
+
+    # 先模糊、再收边：模糊的 reflect 边界会把底边抬回 ~0.5，
+    # 顺序反过来（ramp -> blur）会让 bbox 底边留下一条可见过渡。
+    # fade 自适应：模型输出的下巴可能贴近 bbox 底边（实测有帧 chin 距底仅 5px），
+    # 固定 13px 会把下巴一起压掉；这里保证 fade 至少留出下巴以上 6px。
+    mask = cv2.GaussianBlur(mask, (31, 31), 15)
+    fade = int(min(13, max(2, h - chin_y)))
+    if fade > 1:
+        ramp = np.ones((h, 1), np.float32)
+        ramp[-fade:, 0] = np.linspace(1.0, 0.0, fade)
+        mask = (mask.astype(np.float32) * ramp).astype(np.uint8)
+
+    # 脖子扩展会把 bbox 底部左右外角的背景也混进来（绿幕/墙面压暗成黑影）。
+    # 只压外角：x < 0.20W / x > 0.80W 淡出，y 从下巴上方 20px 才生效；
+    # 下巴 ROI 的 alpha 与不加窗口时逐像素一致，不影响下巴形状。
+    xz = max(8, int(w * 0.20))
+    win_fade = 30.0
+    xs = np.arange(w, dtype=np.float32)[None, :]
+    wx = np.minimum(
+        np.clip((xs - xz) / win_fade, 0.0, 1.0),
+        np.clip((w - xz - xs) / win_fade, 0.0, 1.0),
+    )
+    ys = np.arange(h, dtype=np.float32)[:, None]
+    vy = np.clip((ys - (chin_y - 20)) / win_fade, 0.0, 1.0)
+    win = 1.0 - (1.0 - wx) * vy
+    mask = (mask.astype(np.float32) * win).astype(np.uint8)
+
+    # 保留原眼：下颌闭合弦高于眼睛（pts[0:17] 会覆盖眼睛），
+    # 挖掉双眼+眉毛，避免模型把眼睛换成糊的/错的输出。
+    hole = np.zeros((h, w), np.uint8)
+    for idxs in (
+        range(36, 42),  # 左眼
+        range(42, 48),  # 右眼
+        range(17, 22),  # 左眉
+        range(22, 27),  # 右眉
+        range(27, 36),  # 鼻子：张嘴时模型会把鼻子带着轻微位移，保留 4K 原鼻
+    ):
+        cv2.fillPoly(hole, [pts[list(idxs)].astype(np.int32)], 255)
+    if hole.any():
+        k = max(7, int(w * 0.05)) | 1
+        hole = cv2.dilate(hole, np.ones((k, k), np.uint8))
+        hole = cv2.GaussianBlur(hole, (31, 31), 0).astype(np.float32) / 255.0
+        mask = (mask.astype(np.float32) * (1.0 - hole)).astype(np.uint8)
+
+    return mask, pts
+
+
+def _geometry_mask(h, w):
+    """dlib 不可用时的兜底：下半脸椭圆 + 脖子梯形，仍保留下巴跟随。"""
+    mask = np.zeros((h, w), np.uint8)
+    cv2.ellipse(
+        mask,
+        (int(w * 0.5), int(h * 0.66)),
+        (max(4, int(w * 0.42)), max(4, int(h * 0.34))),
+        0,
+        0,
+        360,
+        255,
+        -1,
+    )
+    poly = np.array(
+        [
+            [int(w * 0.28), int(h * 0.62)],
+            [int(w * 0.72), int(h * 0.62)],
+            [int(w * 0.72), h - 1],
+            [int(w * 0.28), h - 1],
+        ],
+        np.int32,
+    )
+    cv2.fillPoly(mask, [poly], 255)
+    return cv2.GaussianBlur(mask, (31, 31), 15)
+
+
+def _color_match(pred, orig, mask):
+    """核心区逐通道 mean/std 对齐，用 LUT 实现；sp≈0 的通道跳过。"""
+    core = (mask > 128).astype(np.uint8) * 255
+    if int(cv2.countNonZero(core)) < 200:
+        return pred
+    try:
+        mo, so = cv2.meanStdDev(orig, mask=core)
+        mp, sp = cv2.meanStdDev(pred, mask=core)
+    except cv2.error:
+        return pred
+    mo, so = mo.ravel(), so.ravel()
+    mp, sp = mp.ravel(), sp.ravel()
+    out = pred.copy()
+    table = np.arange(256, dtype=np.float32)
+    for c in range(3):
+        if sp[c] < 1e-3:
+            continue
+        lut = np.clip((table - mp[c]) * (so[c] / sp[c]) + mo[c], 0, 255).astype(np.uint8)
+        out[..., c] = cv2.LUT(pred[..., c], lut)
+    return out
+
+
+def _lip_match(pred, orig, pts):
+    """嘴唇局部色差匹配：模型唇色比原帧暗，按嘴唇区域单独做 mean/std 对齐。
+
+    只作用于嘴唇多边形（dilate 0.08W 羽化）；可用 ZL_WAV2LIP_LIP_MATCH=0 关闭。
+    """
+    if os.environ.get("ZL_WAV2LIP_LIP_MATCH", "1").strip().lower() in ("0", "off", "false", "no"):
+        return pred
+    h, w = pred.shape[:2]
+    lip = np.zeros((h, w), np.uint8)
+    cv2.fillPoly(lip, [pts[48:68].astype(np.int32)], 255)
+    core = lip > 0
+    if not core.any():
+        return pred
+    try:
+        mo, so = cv2.meanStdDev(orig, mask=(core.astype(np.uint8) * 255))
+        mp, sp = cv2.meanStdDev(pred, mask=(core.astype(np.uint8) * 255))
+    except cv2.error:
+        return pred
+    mo, so = mo.ravel(), np.maximum(so.ravel(), 1e-3)
+    mp, sp = mp.ravel(), np.maximum(sp.ravel(), 1e-3)
+    adj = pred.copy()
+    table = np.arange(256, dtype=np.float32)
+    for c in range(3):
+        # std 比值夹在 0.7~1.4：避免 sp 很小（张嘴/牙齿高对比）时放大成黑块/白块
+        ratio = float(np.clip(so[c] / sp[c], 0.7, 1.4))
+        lut = np.clip((table - mp[c]) * ratio + mo[c], 0, 255).astype(np.uint8)
+        adj[..., c] = cv2.LUT(pred[..., c], lut)
+    # 只调整嘴唇内部：向内收 2px + 小羽化，避免把唇色糊到嘴唇周围的皮肤上（白边）
+    inner = cv2.erode(lip, np.ones((5, 5), np.uint8))
+    feather = cv2.GaussianBlur(inner, (7, 7), 0).astype(np.float32) / 255.0
+    out = pred.astype(np.float32) * (1.0 - feather[..., None]) + adj.astype(np.float32) * feather[..., None]
+    return np.clip(out, 0, 255).astype(np.uint8)
+
+
+def _add_detail(pred, orig, pts):
+    """把原帧的高频细节回填到模型输出（只补纹理，不动颜色/低频）。
+
+    只在脸颊/下颌外侧生效：避开嘴（防止双唇）和下巴（防止双下巴/重影）。
+    """
+    h, w = pred.shape[:2]
+    mouth = np.zeros((h, w), np.uint8)
+    cv2.fillPoly(mouth, [pts[48:68].astype(np.int32)], 255)
+    k = max(9, int(w * 0.12)) | 1
+    mouth = cv2.dilate(mouth, np.ones((k, k), np.uint8))
+    mouth = cv2.GaussianBlur(mouth, (31, 31), 0).astype(np.float32) / 255.0
+
+    guard = np.zeros((h, w), np.uint8)
+    cv2.ellipse(
+        guard,
+        (int(pts[8][0]), int(pts[8][1]) - 5),
+        (max(10, int(w * 0.18)), max(8, int(h * 0.10))),
+        0,
+        0,
+        360,
+        255,
+        -1,
+    )
+    guard = cv2.GaussianBlur(guard, (31, 31), 0).astype(np.float32) / 255.0
+
+    detail = orig.astype(np.float32) - cv2.GaussianBlur(orig, (0, 0), 1.5).astype(np.float32)
+    weight = (0.8 * (1.0 - mouth) * (1.0 - guard))[..., None]
+    return np.clip(pred.astype(np.float32) + detail * weight, 0, 255).astype(np.uint8)
+
+
+class MaskBlender:
+    """每个 avatar 实例一个，保存逐帧掩码 EMA 状态；predictor 全局共享。"""
+
+    def __init__(self):
+        try:
+            alpha = float(os.environ.get("ZL_WAV2LIP_MASK_ALPHA", "1.0"))
+        except (TypeError, ValueError):
+            alpha = 1.0
+        self.alpha = min(1.0, max(0.0, alpha))
+        self._prev_mask = None
+
+    def _build_mask(self, pred):
+        mask, pts = _landmark_mask(pred)
+        if mask is None:
+            mask, pts = _geometry_mask(pred.shape[0], pred.shape[1]), None
+        if self.alpha < 1.0 and self._prev_mask is not None:
+            if self._prev_mask.shape == mask.shape:
+                mask = (
+                    self.alpha * mask.astype(np.float32)
+                    + (1.0 - self.alpha) * self._prev_mask.astype(np.float32)
+                ).astype(np.uint8)
+        self._prev_mask = mask
+        return mask, pts
+
+    def blend(self, pred, orig):
+        """返回 bbox 尺寸的合成图；失败返回 None（调用方回退硬贴）。"""
+        global _WARNED
+        try:
+            if pred.shape != orig.shape:
+                return None
+            mask, pts = self._build_mask(pred)
+            colored = _color_match(pred, orig, mask)
+            if pts is not None:
+                colored = _lip_match(colored, orig, pts)
+                colored = _add_detail(colored, orig, pts)
+            alpha = mask.astype(np.float32) / 255.0
+            return cv2.blendLinear(colored, orig, alpha, 1.0 - alpha)
+        except Exception as exc:  # noqa: BLE001
+            if not _WARNED:
+                _WARNED = True
+                logger.warning("[face_mask] 掩码混合失败，回退整块贴回: %s", exc)
+            return None

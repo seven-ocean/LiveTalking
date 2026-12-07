@@ -43,10 +43,14 @@ class VideoInfo:
 
 
 def ffmpeg_bin() -> str:
-    """优先 FFMPEG_BIN，其次 PATH 里的 ffmpeg（安装包会把 runtime/bin 加进 PATH）。"""
+    """优先 FFMPEG_BIN，其次 zl-avatar-norm 别名，最后 PATH 里的 ffmpeg。"""
     configured = os.environ.get("FFMPEG_BIN", "").strip()
     if configured:
         return configured
+    root = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
+    alias = os.path.join(root, "runtime", "bin", "zl-avatar-norm")
+    if os.path.isfile(alias):
+        return alias
     return shutil.which("ffmpeg") or "ffmpeg"
 
 
@@ -136,13 +140,21 @@ def probe_video(path: str) -> VideoInfo:
     raise RuntimeError(f"无法读取视频信息: {path}")
 
 
-def estimate_base_memory(frames: int, width: int, height: int) -> int:
-    """估算 load_avatar 常驻内存：full_imgs + face_imgs + 运行队列余量。"""
+def estimate_base_memory(frames: int, width: int, height: int, face_side: int = FACE_IMG_SIDE) -> int:
+    """估算 load_avatar 常驻内存：按需解码缓存 + face_imgs + 运行队列余量。
+
+    全帧序列不再常驻，只保留 ZL_AVATAR_FRAME_BUFFER 帧（默认 40）。
+    """
     if frames <= 0 or width <= 0 or height <= 0:
         return 0
-    full_bytes = frames * width * height * 3
-    face_bytes = frames * FACE_IMG_SIDE * FACE_IMG_SIDE * 3
-    return int((full_bytes + face_bytes) * 1.2 + 256 * 1024 * 1024)
+    try:
+        buffer_frames = min(frames, int(os.environ.get("ZL_AVATAR_FRAME_BUFFER", "40")))
+    except (TypeError, ValueError):
+        buffer_frames = min(frames, 40)
+    full_bytes = buffer_frames * width * height * 3
+    face_side = int(face_side or FACE_IMG_SIDE)
+    face_bytes = frames * face_side * face_side * 3
+    return int((full_bytes + face_bytes) * 1.2 + 512 * 1024 * 1024)
 
 
 def _can_skip_normalize(info: VideoInfo, max_long_side: int, keep_original: bool) -> bool:

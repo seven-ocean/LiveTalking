@@ -123,6 +123,14 @@ class ONNXWav2LipWrapper:
         # 将输出转换回 torch.Tensor
         # 输出保持 CPU：调用方马上会 pred.cpu().numpy()，再拷回 GPU 纯属浪费。
         return torch.from_numpy(outputs[0])
+
+    def model_batch(self):
+        """静态 batch ONNX 模型的固定 batch；dynamic/非静态返回 None。"""
+        try:
+            shape = self.session.get_inputs()[1].shape  # face: [B,6,384,384]
+            return int(shape[0]) if isinstance(shape[0], int) else None
+        except Exception:
+            return None
     
     def eval(self):
         """兼容接口，ONNX 模型不需要 eval 模式"""
@@ -142,13 +150,25 @@ def load_avatar(avatar_id):
     full_imgs_path = f"{avatar_path}/full_imgs" 
     face_imgs_path = f"{avatar_path}/face_imgs" 
     coords_path = f"{avatar_path}/coords.pkl"
-    
-    with open(coords_path, 'rb') as f:
+
+    # 4K 形象用 384 人脸：face_imgs_384 存在且 avatar.json 指定 wav2lip_384 时优先
+    try:
+        with open(os.path.join(avatar_path, "avatar.json"), "r", encoding="utf-8") as f:
+            _meta = json.load(f) or {}
+        _face_384 = os.path.join(avatar_path, "face_imgs_384")
+        if _meta.get("model") == "wav2lip_384" and os.path.isdir(_face_384):
+            face_imgs_path = _face_384
+    except Exception:
+        pass
+
+    # 4K 全帧序列不能常驻内存：按需解码 + 小缓存（见 server/avatar_frames.py）
+    from server.avatar_frames import coords_path_for, open_frame_store
+
+    with open(coords_path_for(avatar_path), 'rb') as f:
         coord_list_cycle = pickle.load(f)
-    frame_list_cycle = None
     input_img_list = glob.glob(os.path.join(full_imgs_path, '*.[jpJP][pnPN]*[gG]'))
     input_img_list = sorted(input_img_list, key=lambda x: int(os.path.splitext(os.path.basename(x))[0]))
-    frame_list_cycle = read_imgs(input_img_list)
+    frame_list_cycle = open_frame_store(avatar_path, name=f"full:{avatar_id}")
     input_face_list = glob.glob(os.path.join(face_imgs_path, '*.[jpJP][pnPN]*[gG]'))
     input_face_list = sorted(input_face_list, key=lambda x: int(os.path.splitext(os.path.basename(x))[0]))
     face_list_cycle = read_imgs(input_face_list)
@@ -237,10 +257,33 @@ class LipReal(BaseAvatar):
         pred = pred.cpu().numpy().transpose(0, 2, 3, 1) * 255.
         return pred
 
+    def _mask_blender_for(self, face_size):
+        from avatars.face_mask import MaskBlender, enabled_for
+
+        if not enabled_for(face_size):
+            return None
+        blender = getattr(self, "_mask_blender", None)
+        if blender is None:
+            blender = MaskBlender()
+            self._mask_blender = blender
+        return blender
+
     def paste_back_frame(self,pred_frame,idx:int):
         bbox = self.coord_list_cycle[idx]
         combine_frame = self.frame_list_cycle[idx].copy()
         y1, y2, x1, x2 = bbox
-        res_frame = cv2.resize(pred_frame.astype(np.uint8),(x2-x1,y2-y1))
+        res_frame = cv2.resize(pred_frame.astype(np.uint8),(x2-x1,y2-y1),
+                               interpolation=cv2.INTER_LANCZOS4)
+
+        # 384 人脸：脸轮廓 + 脖子掩码混合，掩码外保留 4K 原帧
+        # （头发/背景/额头不贴模型输出；下巴随嘴型运动）
+        face_size = self.face_list_cycle[0].shape[0] if len(self.face_list_cycle) else 0
+        blender = self._mask_blender_for(face_size)
+        if blender is not None:
+            comp = blender.blend(res_frame, combine_frame[y1:y2, x1:x2])
+            if comp is not None:
+                combine_frame[y1:y2, x1:x2] = comp
+                return combine_frame
+
         combine_frame[y1:y2, x1:x2] = res_frame
         return combine_frame

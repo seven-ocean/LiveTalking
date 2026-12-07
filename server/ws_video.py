@@ -27,6 +27,7 @@ import resampy
 import soxr
 from aiohttp import WSMsgType, web
 
+from server.model_switch import ModelSwitchRequired
 from server.session_manager import session_manager
 from server.webrtc import HumanPlayer, PLAYBACK_RATE
 from server.ws_h264 import BIN_H264, H264Encoder
@@ -77,7 +78,7 @@ def _align16(value: int) -> int:
 # 2026-11-21 起推理直出，WS 也不再做 0.75 缩放（对齐 WebRTC 的 720x1280）。
 JPEG_QUALITY = _env_int("WS_VIDEO_JPEG_QUALITY", 60)
 VIDEO_SCALE = _env_float("WS_VIDEO_SCALE", 1.0)
-VIDEO_BITRATE = _env_int("WS_VIDEO_BITRATE", 3_000_000)
+VIDEO_BITRATE = _env_int("WS_VIDEO_BITRATE", 0)
 VIDEO_GOP_SECONDS = _env_float("WS_VIDEO_GOP_SECONDS", 0.8)
 VIDEO_PROFILE = (os.environ.get("WS_VIDEO_PROFILE", "baseline") or "baseline").strip().lower()
 VIDEO_PRESET = (os.environ.get("WS_VIDEO_X264_PRESET", "superfast") or "superfast").strip().lower()
@@ -87,6 +88,8 @@ VIDEO_BUFSIZE_FACTOR = _env_float("WS_VIDEO_BUFSIZE_FACTOR", 1.0)
 VIDEO_ALIGN16 = os.environ.get("WS_VIDEO_ALIGN16", "1").strip().lower() not in ("0", "false", "no", "off")
 # 可选：WS 降级通道单独限制帧率（0=跟随数字人 25fps）。低配客户端可用 20 换取稳定。
 WS_FPS = _env_int("WS_VIDEO_FPS", 0)
+# WS 视频帧允许的最大排队年龄；超过就丢旧帧追时间（同步 WebRTC 的 [sync] 逻辑）
+WS_VIDEO_MAX_LAG = _env_float("ZL_WS_VIDEO_MAX_LAG_SECONDS", 0.30)
 # WS 自建会话默认保留一段时间供重连复用；0=旧行为（断开即销毁）
 _KEEP_WS_SESSION = os.environ.get("TALK_WS_KEEP_SESSION", "1").strip().lower() not in ("0", "false", "no", "off")
 DEFAULT_W, DEFAULT_H, DEFAULT_FPS = 256, 256, 25
@@ -129,6 +132,7 @@ def snapshot_stats(sessionid, player, video_slot, stats, h264, codec):
             'downsample': int(vs.get('drops', 0)),
             'feed_pops': int(stats.get('feed_pops', 0)),
             'feed_none': int(stats.get('feed_none', 0)),
+            'feed_stale_dropped': int(stats.get('feed_stale_dropped', 0)),
             'aus_sent': int(stats.get('aus_sent', 0)),
             'audio_sent': int(stats.get('audio_sent', 0)),
             'silence_sent': int(stats.get('silence_sent', 0)),
@@ -145,6 +149,18 @@ def snapshot_stats(sessionid, player, video_slot, stats, h264, codec):
         }
     except Exception:
         logger.debug("ws_video: snapshot_stats failed", exc_info=True)
+
+
+async def _signal_model_switch_and_exit(ws, exc):
+    if ws is not None:
+        try:
+            await ws.send_str(json.dumps({"type": "error", "msg": "model switching, retry",
+                                          "avatar": getattr(exc, "avatar_id", "")}))
+        except Exception:
+            pass
+    await asyncio.sleep(0.5)
+    logger.warning("ws_video: model switch -> %s, exit 42", getattr(exc, "avatar_id", ""))
+    os._exit(42)
 
 
 async def ws_stats(request: web.Request) -> web.Response:
@@ -178,6 +194,7 @@ def _latest_session_with_player():
 
 
 async def ws_video(request: web.Request) -> web.WebSocketResponse:
+    ws = None
     query_sid = (request.query.get("sessionid") or "").strip()
     req_avatar = (request.query.get("avatar") or "").strip()
     req_refaudio = (request.query.get("refaudio") or "").strip()
@@ -232,6 +249,8 @@ async def ws_video(request: web.Request) -> web.WebSocketResponse:
             if req_reftext:
                 params["reftext"] = req_reftext
             sessionid = await session_manager.create_session(params)
+        except ModelSwitchRequired as e:
+            await _signal_model_switch_and_exit(ws, e)
         except Exception:
             logger.exception("ws_video: create_session(avatar) failed")
             return web.Response(status=500, text="create session failed")
@@ -250,6 +269,8 @@ async def ws_video(request: web.Request) -> web.WebSocketResponse:
             if req_reftext:
                 params["reftext"] = req_reftext
             sessionid = await session_manager.create_session(params)
+        except ModelSwitchRequired as e:
+            await _signal_model_switch_and_exit(ws, e)
         except Exception:
             logger.exception("ws_video: create_session failed")
             return web.Response(status=500, text="create session failed")
@@ -401,6 +422,10 @@ async def ws_video(request: web.Request) -> web.WebSocketResponse:
     _sess_fps = int(getattr(_opt, "video_fps", 0) or 0)
     _sess_bitrate = int(getattr(_opt, "video_bitrate", 0) or 0)
     out_scale = req_scale if req_scale > 0 else VIDEO_SCALE
+    # 客户端没有请求任何降档参数（scale/fps/bitrate 全空）= 能力足够，按原生输出；
+    # 否则沿用现场 WS_VIDEO_SCALE（低端机会显式传 0.65/20fps/1.2M）。
+    if req_scale <= 0 and req_fps <= 0 and req_bitrate <= 0:
+        out_scale = 1.0
     out_scale = _clamp(out_scale, 0.25, 1.0)
     if req_max_w > 0 or req_max_h > 0:
         fit = 1.0
@@ -424,16 +449,19 @@ async def ws_video(request: web.Request) -> web.WebSocketResponse:
     fps = max(1, int(fps))
     frame_interval = 1.0 / fps
 
-    # WS 是独立编码器：默认用 WS_VIDEO_BITRATE，不跟随 WebRTC 的 2M 目标；
-    # 需要按会话定制时由客户端显式传 bitrate。
-    base_bitrate = VIDEO_BITRATE or _sess_bitrate or 2_000_000
+    # WS 是独立编码器：按输出像素自动给码率（4K≈37M / 1080p≈9M / 720p≈4M）；
+    # 客户端显式传 bitrate 时优先，运维显式设置 WS_VIDEO_BITRATE 时按面积换算。
     if req_bitrate > 0:
         bitrate = req_bitrate
+    elif VIDEO_BITRATE > 0:
+        bitrate = int(VIDEO_BITRATE * (out_w * out_h) / float(max(1, native_w * native_h)))
     else:
-        area_ratio = (out_w * out_h) / float(max(1, native_w * native_h))
-        bitrate = int(round(base_bitrate * area_ratio))
-    bitrate = int(_clamp(bitrate, 600_000, 8_000_000))
+        bitrate = int(round(out_w * out_h * fps * 0.18))
+    bitrate = int(_clamp(bitrate, 1_500_000, 40_000_000))
     profile = req_profile or VIDEO_PROFILE
+    if not req_profile and profile == "baseline":
+        area = out_w * out_h
+        profile = "high" if area >= 5_000_000 else ("main" if area >= 2_000_000 else "baseline")
     preset = req_preset or VIDEO_PRESET
     gop_seconds = req_gop if req_gop > 0 else VIDEO_GOP_SECONDS
     gop_seconds = _clamp(gop_seconds, 0.1, 5.0)
@@ -541,7 +569,7 @@ async def ws_video(request: web.Request) -> web.WebSocketResponse:
             "w": int(fw), "h": int(fh), "fps": fps,
             "bitrate": int(bitrate),
             "scale": round(float(out_scale), 3),
-            "encoder": "libx264" if h264 is not None else "jpeg",
+            "encoder": (getattr(h264, "encoder", "h264") if h264 is not None else "jpeg"),
         },
         "audio": {"rate": audio_rate, "channels": 1, "format": "s16le"},
     }
@@ -593,7 +621,10 @@ async def ws_video(request: web.Request) -> web.WebSocketResponse:
                 await asyncio.sleep(frame_interval)
                 continue
             item = video_slot.pop()
-            frame, seq = item if isinstance(item, tuple) else (item, -1)
+            if isinstance(item, tuple):
+                frame, seq = item[0], item[1]
+            else:
+                frame, seq = item, -1
             now = time.monotonic()
             if now - (start + slot * frame_interval) > 1.0:
                 slot = int((now - start) / frame_interval)
@@ -736,9 +767,19 @@ async def ws_video(request: web.Request) -> web.WebSocketResponse:
                 slot = 0
                 await asyncio.sleep(frame_interval)
                 continue
+            dropped_stale, last_stale_seq = video_slot.drop_older(WS_VIDEO_MAX_LAG)
+            if dropped_stale:
+                _stats['feed_stale_dropped'] = _stats.get('feed_stale_dropped', 0) + dropped_stale
+                if last_stale_seq >= 0 and last_stale_seq > player.ws_video_sent_seq:
+                    player.ws_video_sent_seq = last_stale_seq
+                logger.info("[sync] ws video drop stale=%d lag=%.0fms",
+                            dropped_stale, dropped_stale * frame_interval * 1000.0)
             item = video_slot.pop()
             _stats['feed_pops'] += 1
-            frame, seq = item if isinstance(item, tuple) else (item, -1)
+            if isinstance(item, tuple):
+                frame, seq = item[0], item[1]
+            else:
+                frame, seq = item, -1
             target = start + slot * frame_interval
             now = time.monotonic()
             if now < target:
@@ -782,8 +823,9 @@ async def ws_video(request: web.Request) -> web.WebSocketResponse:
     paused_reason = ['']
     _stats = {'feed_pops': 0, 'feed_none': 0, 'aus_sent': 0,
               'audio_sent': 0, 'silence_sent': 0, 'audio_lead': 0,
-              'video_bw_dropped': 0, 'send_ms_sum': 0.0, 'send_frames': 0,
-              'tx_limit': _tx_limit[0], 'paused_reason': '', 'paused_seconds': 0}
+              'video_bw_dropped': 0, 'feed_stale_dropped': 0,
+              'send_ms_sum': 0.0, 'send_frames': 0, 'tx_limit': _tx_limit[0],
+              'paused_reason': '', 'paused_seconds': 0}
     client_stats = {}
 
     async def _stats_loop():

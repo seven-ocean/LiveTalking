@@ -245,6 +245,7 @@ async def run_client(
     text: str = None,
     no_save: bool = False,
     max_wait: int = 60,
+    avatar: str = None,
 ):
     """
     主流程:
@@ -312,6 +313,8 @@ async def run_client(
         "sdp": pc.localDescription.sdp,
         "type": pc.localDescription.type,
     }
+    if avatar:
+        payload["avatar"] = avatar
     async with aiohttp.ClientSession() as session:
         async with session.post(
             f"{server_url}/offer",
@@ -525,6 +528,11 @@ def main():
         help="检测说话结束的静默阈值(秒) (默认: 2.0)",
     )
     parser.add_argument(
+        "--avatar",
+        default=None,
+        help="指定形象 ID（默认用服务端启动形象）",
+    )
+    parser.add_argument(
         "--no-save",
         action="store_true",
         help="不保存文件，只打印统计信息",
@@ -568,6 +576,7 @@ def main():
             text=args.text,
             no_save=args.no_save,
             max_wait=args.max_wait,
+            avatar=args.avatar,
         )
     )
 

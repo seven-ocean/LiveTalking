@@ -14,7 +14,7 @@ POST /api/avatar/task
 
 | 参数 | 必填 | 类型 | 默认值 | 说明 |
 |------|------|------|--------|------|
-| `model` | 是 | string | — | 模型类型：`wav2lip_96`（720p/远景）/ `wav2lip`（256，1080p/中景）/ `wav2lip_384`（实验，近景/高分辨率）/ `musetalk` |
+| `model` | 是 | string | — | 模型类型：`wav2lip_96`（720p/远景）/ `wav2lip`（256，1080p/中景）/ `wav2lip_384`（4K/近景，384 人脸）/ `musetalk` |
 | `avatar_id` | 是 | string | — | Avatar 唯一标识符 |
 | `video_file` | 否 | file | — | 上传的视频文件（multipart），保存到 `./data/tmp/` |
 | `video_path` | 条件 | string | — | 视频文件本地路径（未上传 `video_file` 时必填） |
@@ -42,11 +42,32 @@ POST /api/avatar/task
 失败回退 PyTorch。与现有 `wav2lip`/`wav2lip_384` 完全隔离，不影响旧形象。
 上传上限 16GB；前端 5GB 限制已移除。
 
-**wav2lip_384（实验）**：独立模型类型，使用 `qiaoan/Wav2Lip384` 的 384 权重
+**wav2lip_384（4K/近景）**：独立模型类型，使用 `hyfevian/wav2lip384` 的 384 权重
 `models/wav2lip/wav2lip384.pth`（507 key，SAM + conv_384 架构），人脸裁剪 384；
-推理优先加载 `models/onnx/wav2lip/wav2lip384.onnx` 走 MACAExecutionProvider(MRT)，失败回退 PyTorch。
-MACA 的 SAM ReduceMax 在 batch>=2 会触发 xnack/ATU fault，因此 384 固定 batch=1；
-与现有 `wav2lip` 完全隔离，不影响旧形象。
+贴回走 `avatars/face_mask.py`：dlib 68 点脸轮廓（0..17）+ 下巴以下 neck-lower 扩展 +
+`GaussianBlur(31,15)` + 核心区 mean/std 色差 + `cv2.blendLinear`，掩码外保留原帧；
+合成前对 bbox 底部左右外角（x 外 20%、30px 渐隐）加软窗口，避免绿幕底角被压暗；
+底部收边放在模糊之后且 fade 自适应（`min(13, max(2, h - chin_y))`），避免贴底的下巴被压掉；
+挖掉双眼/眉毛孔保留原眼，并把原帧高频纹理回填到脸颊/下颌外侧（避开嘴和下巴），
+解决模型输出无皮肤纹理的“脸颊糊/贴图感”。
+下巴 ROI 的掩码与不加窗口时逐像素一致（不做“只取下巴弧”的脖子多边形，避免下巴变形）。
+不能只用嘴部掩码或与 diff 相交，否则下巴不跟随。需要 dlib 与
+`models/dlib/shape_predictor_68_face_landmarks.dat`，缺失时降级为几何掩码。
+推理默认走 PyTorch（384 ONNX 的 MACA EP 加载即多占约 18GB RSS）；需要 MRT 时显式开
+`ZL_WAV2LIP384_ONNX=1`，失败回退 PyTorch。
+PyTorch/ONNX 都支持 batch>1：ONNX 用 `scripts/export_wav2lip384_onnx.py` 导出的
+静态 batch 模型（SAM reduce 按样本拆，bs4 约 7ms/帧）。能力中心 Human 的 384 专属参数：
+`wav2lip384_batch`（默认 4）、`wav2lip384_use_onnx`（默认 true）、`wav2lip384_onnx_path`；
+256 仍用 `batch_size`/`use_onnx`。`img_size` 由模型名固定（384/256）。
+4K 源（长边 ≥3000）**默认用 384 的 `wav2lip_384`**（`face_imgs_384`）；
+`scripts/migrate_avatar_runtime.py` 默认生成 `face_imgs_384/` 并把 `avatar.json.model`
+改为 `wav2lip_384`；需要回退 256 时加 `--faces-256`（原 `face_imgs` 保留）。
+只有源片确实是 4K（长边 ≥3000）的形象才切 384；1120×1960 之类的“4K 命名”形象保持 256。
+
+**运行时帧（memory）**：`load_avatar` 不再把 `full_imgs` 整段读入内存；首次运行/迁移时
+生成 `full_imgs_rt/*.jpg`，`server/avatar_frames.py` 的 FrameStore 按需解码 + 预取
+（`ZL_AVATAR_FRAME_BUFFER` 默认 40 帧、`ZL_AVATAR_FRAME_WORKERS` 默认 2）。
+4K 单套常驻约 2GB，与视频时长无关；`ZL_AVATAR_FRAME_STORE=0` 可回退旧行为。
 
 **响应**:
 

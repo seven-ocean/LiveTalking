@@ -9,10 +9,6 @@ cd "$DIR" || exit 1
 
 # 现场性能参数（由 fix-perf 安装脚本生成；不存在时使用代码默认值）
 PERF_ENV="${ZL_TALK_PERF_ENV:-$DIR/../runtime/conf/talk-perf.env}"
-if [ -f "$PERF_ENV" ]; then
-  # shellcheck disable=SC1090
-  . "$PERF_ENV"
-fi
 
 PY="${1:?usage: run_talking.sh <python> <app args...>}"
 shift
@@ -23,11 +19,6 @@ AVATAR="${TALK_AVATAR_ID:-wav2lip256_avatar6}"
 # restart/release：切换时退出旧进程、重启新模型，释放 GPU/CUDA 资源（低配机）
 # auto：显存充足时 keep；显存不足且要换模型时，app 写目标后 rc=42，
 #       由本 wrapper 重启新进程（避免把 SoVITS/ASR 挤到 OOM）
-MODE="${TALK_MODEL_SWITCH_MODE:-auto}"
-case "$MODE" in
-  restart|release) PROCESS_SWITCH=1 ;;
-  *) PROCESS_SWITCH=0 ;;
-esac
 if [ -f "$TARGET" ]; then
   AVATAR="$(cat "$TARGET")"
   rm -f "$TARGET"
@@ -42,6 +33,16 @@ cleanup() {
 trap cleanup TERM INT
 
 while true; do
+  # 每轮重新读性能参数：patch 更新 talk-perf.env 后，子进程重启即可生效
+  if [ -f "$PERF_ENV" ]; then
+    # shellcheck disable=SC1090
+    . "$PERF_ENV"
+  fi
+  MODE="${TALK_MODEL_SWITCH_MODE:-auto}"
+  case "$MODE" in
+    restart|release) PROCESS_SWITCH=1 ;;
+    *) PROCESS_SWITCH=0 ;;
+  esac
   ZL_DEFER_MODEL_LOAD=1 ZL_PROCESS_SWITCH="$PROCESS_SWITCH" ZL_SWITCH_TARGET_FILE="$TARGET" \
     TALK_AVATAR_ID="$AVATAR" "$PY" "$@" --avatar_id "$AVATAR" &
   child=$!

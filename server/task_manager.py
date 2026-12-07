@@ -187,9 +187,10 @@ class TaskManager:
                 target_width, target_height = stored_work_width, stored_work_height
 
             if need_base:
-                max_mem_gb = float(os.environ.get('AVATAR_MAX_BASE_MEMORY_GB', '6'))
+                max_mem_gb = float(os.environ.get('AVATAR_MAX_BASE_MEMORY_GB', '3'))
                 frames = base_frames_from_actions(info, actions_param)
-                mem = estimate_base_memory(frames, target_width, target_height)
+                mem = estimate_base_memory(frames, target_width, target_height,
+                                           face_side=effective.get('img_size'))
                 if max_mem_gb > 0 and mem > max_mem_gb * 1024 ** 3:
                     raise ValueError(
                         f"预计基座/动作帧常驻内存约 {mem / 1024 ** 3:.1f}GB，超过限制 {max_mem_gb:.1f}GB；"

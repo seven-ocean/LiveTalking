@@ -49,6 +49,12 @@ except ImportError:  # direct script execution
     from rtc_bitrate_guard import install_bitrate_guard
 install_bitrate_guard()
 
+try:
+    from server.rtc_mxenc import install_mxenc_encoder
+except ImportError:  # direct script execution
+    from rtc_mxenc import install_mxenc_encoder
+install_mxenc_encoder()
+
 from utils.logger import logger, get_webrtc_logger
 from utils.hardware_monitor import log_resource_snapshot
 
@@ -151,6 +157,23 @@ def _force_target_bitrate(enc, bps: int) -> bool:
         return True
     except Exception:
         return False
+
+
+def _close_pc_encoders(pc) -> None:
+    """关掉该 PC 上的自定义编码器子进程（ZLMXEncH264Encoder.close）。"""
+    try:
+        senders = pc.getSenders()
+    except Exception:
+        return
+    for sender in senders:
+        enc = getattr(sender, "_RTCRtpSender__encoder", None)
+        close = getattr(enc, "close", None)
+        if not callable(close):
+            continue
+        try:
+            close()
+        except Exception:
+            logger.debug("close pc encoder failed", exc_info=True)
 
 
 async def _enforce_bitrate_cap(player, pc, cap_bps: int) -> None:
@@ -361,6 +384,7 @@ class RTCManager:
             if getattr(pc, '_zl_sessionid', None) != sessionid:
                 continue
             self.pcs.discard(pc)
+            _close_pc_encoders(pc)
             try:
                 await pc.close()
             except Exception:
@@ -665,6 +689,7 @@ class RTCManager:
                 "starting pc cleanup",
                 extra={"sessionid": sessionid},
             )
+            _close_pc_encoders(pc)
             try:
                 # pc.close() 内部可能触发同步的 thread.join，用 wait_for 限制在事件循环中的时间；
                 # 即使超时也不阻塞循环，后续丢弃引用让 Python 垃圾回收兜底。
@@ -884,6 +909,7 @@ class RTCManager:
         async def on_connectionstatechange():
             logger.info("Connection state is %s", pc.connectionState)
             if pc.connectionState == "failed":
+                _close_pc_encoders(pc)
                 await pc.close()
                 self.pcs.discard(pc)
 
@@ -1067,6 +1093,8 @@ class RTCManager:
         """关闭全部 PeerConnection"""
         for sid in list(self.flv_publishers.keys()):
             await self.stop_flv_publish(sid)
+        for pc in list(self.pcs):
+            _close_pc_encoders(pc)
         coros = [pc.close() for pc in self.pcs]
         await asyncio.gather(*coros)
         self.pcs.clear()

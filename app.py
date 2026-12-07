@@ -107,6 +107,26 @@ _AVATAR_CACHE_MAX = int(os.getenv("ZL_AVATAR_CACHE_MAX", "2"))
 _avatar_last_used: Dict[str, float] = {}
 _avatar_evict_lock = Lock()
 
+
+def _close_avatar_payload(payload) -> None:
+    """释放形象帧缓存（FrameStore 的后台线程必须显式 close，否则线程持有引用不会回收）。"""
+    try:
+        frames = payload[0] if isinstance(payload, (tuple, list)) and payload else payload
+        close = getattr(frames, "close", None)
+        if callable(close):
+            close()
+    except Exception:
+        logger.debug("关闭形象帧缓存失败", exc_info=True)
+
+
+def _drop_avatar(avatar_id: str) -> None:
+    payload = global_avatars.pop(avatar_id, None)
+    _avatar_last_used.pop(avatar_id, None)
+    with _avatar_state_lock:
+        _avatar_state.pop(avatar_id, None)
+    if payload is not None:
+        _close_avatar_payload(payload)
+
 # ─── 进程级模型切换 ─────────────────────────────────────────────
 # app.py 只加载一个模型；切换到另一个模型时写目标 avatar 后以 42 退出，
 # 由 run_talking.sh 重启新进程。这样 GPU/CUDA 上下文由 OS 彻底回收。
@@ -185,6 +205,51 @@ def _resolve_onnx_paths(model_name: str, opt):
             onnx_path = './models/onnx/wav2lip/wav2lip384.onnx'
     return onnx_path, vae_path
 
+_LAUNCH_CACHE = {}
+
+
+def _launch_params():
+    """读取 runtime/conf/zl-talking.launch.json（能力中心 launch 参数），启动期缓存。"""
+    global _LAUNCH_CACHE
+    if _LAUNCH_CACHE:
+        return _LAUNCH_CACHE
+    data = {}
+    try:
+        path = os.environ.get('ZL_TALKING_LAUNCH_FILE')
+        if not path:
+            root = os.environ.get('AIHUMAN_ROOT')
+            path = (os.path.join(root, 'runtime', 'conf', 'zl-talking.launch.json')
+                    if root else os.path.join(os.getcwd(), '..', 'runtime', 'conf',
+                                              'zl-talking.launch.json'))
+        with open(path, encoding='utf-8') as f:
+            data = json.load(f) or {}
+    except Exception:
+        data = {}
+    _LAUNCH_CACHE = data if isinstance(data, dict) else {}
+    return _LAUNCH_CACHE
+
+
+def _wav2lip384_batch():
+    """384 专属 batch：能力中心 wav2lip384_batch > env ZL_WAV2LIP384_BATCH > 4。"""
+    raw = _launch_params().get('wav2lip384_batch')
+    if raw is None or str(raw).strip() == '':
+        raw = os.environ.get('ZL_WAV2LIP384_BATCH', '4')
+    try:
+        return max(1, min(16, int(raw)))
+    except (TypeError, ValueError):
+        return 4
+
+
+def _wav2lip384_use_onnx():
+    """384 专属 ONNX 开关：能力中心 wav2lip384_use_onnx > env ZL_WAV2LIP384_ONNX > 1。"""
+    raw = _launch_params().get('wav2lip384_use_onnx')
+    if raw is None or str(raw).strip() == '':
+        raw = os.environ.get('ZL_WAV2LIP384_ONNX', '1')
+    if isinstance(raw, str):
+        return raw.strip().lower() in ('1', 'true', 'yes', 'on')
+    return bool(raw)
+
+
 def _load_model_weights(model_name: str, avatar_mod, opt):
     """加载指定模型权重（迁移自原 main() 的 if/elif 分支）。"""
     onnx_path, vae_path = _resolve_onnx_paths(model_name, opt)
@@ -206,14 +271,42 @@ def _load_model_weights(model_name: str, avatar_mod, opt):
                 logger.warning("[wav2lip_96] ONNX/MRT 加载失败，回退 PyTorch: %s", e)
         return avatar_mod.load_model("./models/wav2lip/wav2lip96.pth")
     if model_name == 'wav2lip_384':
-        # 384 优先走 ONNX + MACAExecutionProvider(MRT)；ONNX 不存在/加载失败再回退 PyTorch。
-        onnx_384 = './models/onnx/wav2lip/wav2lip384.onnx'
-        if os.path.exists(onnx_384):
+        # 384 参数走能力中心 launch：wav2lip384_batch / wav2lip384_use_onnx /
+        # wav2lip384_onnx_path（env 兜底）。ONNX 必须是“按样本拆 SAM reduce”的
+        # 静态 batch 模型（scripts/export_wav2lip384_onnx.py）。
+        _want_batch = _wav2lip384_batch()
+        _cfg_path = str(_launch_params().get('wav2lip384_onnx_path') or '').strip()
+        _bs_onnx = f'./models/onnx/wav2lip/wav2lip384_bs{_want_batch}.onnx'
+        if _cfg_path:
+            onnx_384 = _cfg_path
+        elif os.path.exists(_bs_onnx):
+            onnx_384 = _bs_onnx
+        else:
+            # 只有旧 bs1 模型：强制 batch=1，旧模型 batch>1 会在 MACA 上崩
+            onnx_384 = './models/onnx/wav2lip/wav2lip384.onnx'
+            if _want_batch != 1:
+                logger.warning(
+                    "[wav2lip_384] 缺少 wav2lip384_bs%d.onnx，ONNX 回退 batch=1（旧模型）",
+                    _want_batch,
+                )
+                _want_batch = 1
+        if _wav2lip384_use_onnx() and os.path.exists(onnx_384):
             try:
-                return avatar_mod.load_onnx_model(onnx_384)
+                logger.info("[wav2lip_384] 加载 ONNX: %s (batch=%s)", onnx_384, _want_batch)
+                m = avatar_mod.load_onnx_model(onnx_384)
+                try:
+                    m._wav2lip384_batch = _want_batch
+                except Exception:
+                    pass
+                return m
             except Exception as e:
                 logger.warning("[wav2lip_384] ONNX/MRT 加载失败，回退 PyTorch: %s", e)
-        return avatar_mod.load_model("./models/wav2lip/wav2lip384.pth")
+        m = avatar_mod.load_model("./models/wav2lip/wav2lip384.pth")
+        try:
+            m._wav2lip384_batch = _want_batch
+        except Exception:
+            pass
+        return m
     # ultralight
     return avatar_mod.load_model(opt)
 
@@ -246,6 +339,71 @@ def _gpu_low_for_model_load() -> bool:
     return low
 
 
+_MODEL_EXTRA_MEM_GB = {
+    "wav2lip_384": 7.0,
+    "wav2lip": 8.0,
+    "wav2lip_96": 3.0,
+    "musetalk": 8.0,
+    "ultralight": 3.0,
+}
+
+
+def _cgroup_mem_current_mb() -> float:
+    for path in ("/sys/fs/cgroup/memory.current",
+                 "/sys/fs/cgroup/memory/memory.usage_in_bytes"):
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                raw = f.read().strip()
+            if raw and raw != "max":
+                return int(raw) / 1048576.0
+        except Exception:
+            continue
+    return 0.0
+
+
+def _mem_available_mb() -> float:
+    """优先用 cgroup 余量（容器/服务实际上限），否则用 /proc/meminfo MemAvailable。"""
+    limit = _cgroup_mem_limit_mb()
+    cur = _cgroup_mem_current_mb()
+    if limit > 0 and cur > 0:
+        return max(0.0, limit - cur)
+    try:
+        with open("/proc/meminfo", "r", encoding="utf-8") as f:
+            for line in f:
+                if line.startswith("MemAvailable:"):
+                    return int(line.split()[1]) / 1024.0
+    except Exception:
+        pass
+    return 0.0
+
+
+def _host_low_for_model_load(model_name: str) -> bool:
+    """再加载一套模型是否会挤爆主机内存；读不到用量时保守返回 False。"""
+    try:
+        reserve = float(os.environ.get("ZL_MODEL_MEM_RESERVE_MB", "4096"))
+    except (TypeError, ValueError):
+        reserve = 4096.0
+    env_key = "ZL_MODEL_EXTRA_MEM_GB_" + model_name.upper().replace("-", "_")
+    default_gb = _MODEL_EXTRA_MEM_GB.get(model_name, 8.0)
+    try:
+        extra_gb = float(os.environ.get(env_key)
+                         or os.environ.get("ZL_MODEL_EXTRA_MEM_GB")
+                         or default_gb)
+    except (TypeError, ValueError):
+        extra_gb = default_gb
+    avail = _mem_available_mb()
+    need = extra_gb * 1024.0 + reserve
+    if avail <= 0:
+        return False
+    low = avail < need
+    logger.info(
+        "[auto-switch] host mem available=%.0fMB need=%.0fMB "
+        "(extra=%.1fGB reserve=%.0fMB) low=%s",
+        avail, need, extra_gb, reserve, low,
+    )
+    return low
+
+
 def _needs_model_switch(avatar_id: str) -> bool:
     """是否需要进程级切换模型。
 
@@ -264,14 +422,14 @@ def _needs_model_switch(avatar_id: str) -> bool:
     if _PROCESS_SWITCH or _MODEL_SWITCH_MODE in ("restart", "release"):
         return True
     if _MODEL_SWITCH_MODE == "auto":
-        if _gpu_low_for_model_load():
+        if _gpu_low_for_model_load() or _host_low_for_model_load(model_name):
             logger.info(
-                "[auto-switch] 显存不足，模型切换走进程重启: loaded=%s target=%s",
+                "[auto-switch] 显存/内存不足，模型切换走进程重启: loaded=%s target=%s",
                 list(_model_runtimes.keys()), model_name,
             )
             return True
         logger.info(
-            "[auto-switch] 显存充足，keep 模式加载新模型: %s", model_name,
+            "[auto-switch] 显存/内存充足，keep 模式加载新模型: %s", model_name,
         )
         return False
     return False
@@ -310,10 +468,7 @@ def _release_other_models(keep_model: str) -> None:
     for aid in list(global_avatars):
         try:
             if resolve_avatar_model(aid) != keep_model:
-                global_avatars.pop(aid, None)
-                _avatar_last_used.pop(aid, None)
-                with _avatar_state_lock:
-                    _avatar_state.pop(aid, None)
+                _drop_avatar(aid)
                 released.append(f"avatar:{aid}")
         except Exception:
             pass
@@ -370,9 +525,20 @@ def ensure_model_runtime(model_name: str) -> dict:
         # warm_up 签名各模型不同；ultralight 的 warm_up 依赖形象数据，延后到 main() 处理（保持原行为）
         if model_name in ('wav2lip', 'wav2lip_96', 'wav2lip_384'):
             # Wav2Lip 的 warmup 必须保留，不能跳过；只对 MuseTalk 做延迟 warmup
-            # 384/MRT 的 SAM ReduceMax 在 batch>=2 会崩，固定 batch=1；96 标准模型可 batch=16
-            _bs = 1 if model_name == 'wav2lip_384' else opt.batch_size
-            avatar_mod.warm_up(_bs, weights, _warmup_resolution(model_name))
+            # 384 PyTorch/ONNX 都支持 batch>1：ONNX 用“按样本拆 SAM reduce”的静态 batch 模型
+            # （wav2lip384_bsN.onnx），bs4 实测 7ms/帧；旧 bs1 模型仍可回退。
+            if model_name == 'wav2lip_384':
+                _bs = _wav2lip384_batch()
+            else:
+                _bs = opt.batch_size
+            try:
+                avatar_mod.warm_up(_bs, weights, _warmup_resolution(model_name))
+            except Exception:
+                if _bs > 1:
+                    logger.warning('warmup batch=%d 失败，回退 batch=1 重试', _bs)
+                    avatar_mod.warm_up(1, weights, _warmup_resolution(model_name))
+                else:
+                    raise
         elif model_name == 'musetalk':
             # 跳过 warmup：MuseTalk 的 warmup 会一次性分配大块内存/显存，
             # 在 16GB sGPU 配额下会直接把进程打掉；首次真实请求再按需分配。
@@ -489,7 +655,7 @@ def _evict_avatars(keep: str = "") -> None:
         except (TypeError, ValueError):
             high_pct = 0.8
         rss_mb = _process_rss_mb()
-        if rss_mb > limit_mb * high_pct and max_keep > 1:
+        if rss_mb > limit_mb * high_pct and max_keep != 1:
             max_keep = 1
             logger.warning(
                 "形象缓存内存护栏触发：RSS %.0fMB / 上限 %.0fMB（%.0f%%），只保留 1 套形象",
@@ -503,10 +669,7 @@ def _evict_avatars(keep: str = "") -> None:
             if not candidates:
                 break
             victim = min(candidates, key=lambda aid: _avatar_last_used.get(aid) or 0.0)
-            global_avatars.pop(victim, None)
-            _avatar_last_used.pop(victim, None)
-            with _avatar_state_lock:
-                _avatar_state.pop(victim, None)
+            _drop_avatar(victim)
             dropped.append(victim)
 
     # 3) 空闲超时（默认 300s；0 表示不按空闲淘汰）
@@ -521,10 +684,7 @@ def _evict_avatars(keep: str = "") -> None:
                 continue
             if now - (_avatar_last_used.get(aid) or 0.0) < idle_limit:
                 continue
-            global_avatars.pop(aid, None)
-            _avatar_last_used.pop(aid, None)
-            with _avatar_state_lock:
-                _avatar_state.pop(aid, None)
+            _drop_avatar(aid)
             dropped.append(aid)
 
     if dropped:
@@ -607,10 +767,7 @@ def _release_idle_model_runtimes() -> None:
                 try:
                     if resolve_avatar_model(aid) != model:
                         continue
-                    global_avatars.pop(aid, None)
-                    _avatar_last_used.pop(aid, None)
-                    with _avatar_state_lock:
-                        _avatar_state.pop(aid, None)
+                    _drop_avatar(aid)
                 except Exception:
                     pass
             released.append(model)
@@ -688,6 +845,11 @@ def build_avatar_session(sessionid:str, params:dict)->BaseAvatar:
 
     avatar_id = params.get('avatar') or opt.avatar_id
     opt_this.avatar_id = avatar_id
+    # 384 与 256 不同时驻留：WS 路径也走进程级切换（TALK_MODEL_SWITCH_MODE=restart）
+    from server.model_switch import ModelSwitchRequired
+    if _needs_model_switch(avatar_id):
+        _write_switch_target(avatar_id)
+        raise ModelSwitchRequired(avatar_id)
     ref_audio = _session_str(params, 'refaudio', 'refAudio', 'ref_audio') or ''
     ref_text = _session_str(params, 'reftext', 'refText', 'ref_text') or ''
 
@@ -811,26 +973,34 @@ def build_avatar_session(sessionid:str, params:dict)->BaseAvatar:
         max_bitrate = int(os.environ.get('ZL_WEBRTC_MAX_BITRATE', '60000000') or 60000000)
     except (TypeError, ValueError):
         max_bitrate = 60000000
-    cli_bitrate_kbps = _override_int('webrtc_bitrate', 0)
-    if cli_bitrate_kbps > 0:
-        bitrate = cli_bitrate_kbps * 1000
-    else:
-        try:
-            bitrate = int(os.environ.get('ZL_WEBRTC_BITRATE', '2000000') or 2000000)
-        except (TypeError, ValueError):
-            bitrate = 2000000
-    bitrate = max(500000, min(bitrate, max_bitrate))
-
-    cli_min_kbps = _override_int('webrtc_min_bitrate', 0)
     cap_factor = max(1.0, _override_float('webrtc_bitrate_cap_factor', 1.5))
     maxrate_factor = max(1.0, _override_float('webrtc_maxrate_factor', 1.2))
     bufsize_ms = max(50.0, _override_float('webrtc_bufsize_ms', 200.0))
+
+    # 4K / 1080p / 720p 码率严格分开：各用各自的 webrtc_*_bitrate；
+    # 共用 webrtc_bitrate/webrtc_min_bitrate 只作为旧配置兜底。
     try:
-        env_min = int(os.environ.get('ZL_WEBRTC_H264_MIN_BITRATE', '750000') or 750000)
+        area = int(nw) * int(nh)
+    except Exception:
+        area = 0
+    base_kbps = _override_int('webrtc_bitrate', 0)
+    base_min_kbps = _override_int('webrtc_min_bitrate', 0)
+    try:
+        env_kbps = int(os.environ.get('ZL_WEBRTC_BITRATE', '0') or 0) // 1000
+        env_min_kbps = int(os.environ.get('ZL_WEBRTC_H264_MIN_BITRATE', '0') or 0) // 1000
     except (TypeError, ValueError):
-        env_min = 750000
-    min_bps = cli_min_kbps * 1000 if cli_min_kbps > 0 else env_min
-    min_bps = max(0, min(min_bps, bitrate))
+        env_kbps = env_min_kbps = 0
+    if area >= 5_000_000:
+        spec_kbps = _override_int('webrtc_4k_bitrate', 0) or base_kbps or env_kbps or 37000
+        spec_min_kbps = _override_int('webrtc_4k_min_bitrate', 0) or base_min_kbps or env_min_kbps or 18000
+    elif short >= 1000:
+        spec_kbps = _override_int('webrtc_1080p_bitrate', 0) or base_kbps or env_kbps or 8000
+        spec_min_kbps = _override_int('webrtc_1080p_min_bitrate', 0) or base_min_kbps or env_min_kbps or 4000
+    else:
+        spec_kbps = _override_int('webrtc_720p_bitrate', 0) or base_kbps or env_kbps or 2500
+        spec_min_kbps = _override_int('webrtc_720p_min_bitrate', 0) or base_min_kbps or env_min_kbps or 1200
+    bitrate = max(500000, min(int(spec_kbps) * 1000, max_bitrate))
+    min_bps = max(0, min(int(spec_min_kbps) * 1000, bitrate))
 
     opt_this.webrtc_scale = 1.0
     opt_this.video_fps = fps

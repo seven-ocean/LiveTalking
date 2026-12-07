@@ -9,6 +9,8 @@
 当前走 PyTorch/MACA 推理；需要 ONNX 时再单独导出 wav2lip384.onnx。
 """
 
+import os
+
 import torch
 
 from registry import register
@@ -40,15 +42,60 @@ def load_model(path):
 class LipReal384(_LipReal):
     """复用现有 Wav2Lip 的 Mel 特征、paste-back 和讲解片段逻辑，只换 384 模型。
 
-    MACAExecutionProvider 的 SAM ReduceMax 在 batch>=2 会触发 xnack/ATU fault；
-    384 固定 batch_size=1（实测 384 ONNX/MRT 单帧约 0.01s），ASR 特征批次同步为 1。
+    PyTorch/MACA 和静态 batch ONNX 都支持 batch>1：
+    - PyTorch bs4 约 7.7ms/帧、bs1 约 13.6ms/帧；
+    - ONNX 用 scripts/export_wav2lip384_onnx.py 导出的 wav2lip384_bsN.onnx
+      （SAM reduce 按样本拆，绕开 MACA ReduceMax batch>1 的 xnack/ATU fault），
+      bs4 实测约 7.0ms/帧。
+    默认 ZL_WAV2LIP384_BATCH=4；ONNX 静态模型的 batch 以模型输入为准。
     """
 
     def __init__(self, opt, model, avatar):
         super().__init__(opt, model, avatar)
-        self.batch_size = 1
+        # 能力中心 wav2lip384_batch 由 app._load_model_weights 挂到 model 上；env 兜底
+        try:
+            want = int(getattr(model, "_wav2lip384_batch", 0) or 0)
+        except (TypeError, ValueError):
+            want = 0
+        if not want:
+            try:
+                want = int(os.environ.get("ZL_WAV2LIP384_BATCH", "4") or 4)
+            except (TypeError, ValueError):
+                want = 4
+        want = max(1, min(16, want))
+        # 静态 batch ONNX 模型：必须用模型自己的 batch（wav2lip384_bsN.onnx）
+        _model_batch = getattr(model, "model_batch", None)
+        if callable(_model_batch):
+            try:
+                _mb = _model_batch()
+            except Exception:
+                _mb = None
+            if _mb:
+                want = int(_mb)
+        if want > 1 and not self._batch_selftest(want):
+            want = 1
+        self.batch_size = want
         if getattr(self, "asr", None) is not None:
-            self.asr.batch_size = 1
+            self.asr.batch_size = want
+        logger.info("[wav2lip_384] batch_size=%d", want)
+
+    def _batch_selftest(self, bs):
+        """启动时验证目标 batch 是否能跑；失败回退 1，避免 render 线程反复崩。"""
+        try:
+            with torch.no_grad():
+                mel = torch.zeros(bs, 1, 80, 16, device=device)
+                img = torch.zeros(bs, 6, 384, 384, device=device)
+                self.model(mel, img)
+            logger.info("[wav2lip_384] batch=%d 自检通过", bs)
+            return True
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("[wav2lip_384] batch=%d 自检失败，回退 batch=1: %s", bs, exc)
+            try:
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
+            except Exception:
+                pass
+            return False
 
     def inference_batch(self, index, audiofeat_batch):
         pred = super().inference_batch(index, audiofeat_batch)

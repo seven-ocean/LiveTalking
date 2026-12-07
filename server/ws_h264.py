@@ -34,10 +34,57 @@ def _ffmpeg_bin() -> str:
     if explicit and os.path.isfile(explicit):
         return explicit
     root = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
+    # 进程名可读：WS 1080p/720p 的 CPU x264
+    alias = os.path.join(root, "runtime", "bin", "zl-ws-x264")
+    if os.path.isfile(alias):
+        return alias
     bundled = os.path.join(root, "runtime", "bin", "ffmpeg")
     if os.path.isfile(bundled):
         return bundled
     return shutil.which("ffmpeg") or "ffmpeg"
+
+
+def _mxenc_bin() -> str:
+    """带 MetaX VPU 编码器的厂商 ffmpeg（FFmpeg 4.x + h264_mxenc）。"""
+    root = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
+    alias = os.path.join(root, "runtime", "bin", "zl-ws-mxenc")
+    if os.path.isfile(alias):
+        return alias
+    explicit = os.environ.get("ZL_FFMPEG_MXENC_BIN", "")
+    if explicit and os.path.isfile(explicit):
+        return explicit
+    for path in ("/opt/maca/ffmpeg/bin/ffmpeg", "/opt/maca-3.5.3/ffmpeg/bin/ffmpeg"):
+        if os.path.isfile(path):
+            return path
+    return ""
+
+
+def _mxenc_env():
+    root = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
+    paths = [
+        os.environ.get("ZL_MXENC_LIB_PATH", ""),
+        os.path.join(root, "runtime", "lib"),
+        "/opt/maca/ffmpeg/thirdparty/lib",
+        "/opt/maca/ffmpeg/lib",
+        "/opt/maca/lib",
+    ]
+    old = os.environ.get("LD_LIBRARY_PATH", "")
+    if old:
+        paths.append(old)
+    env = os.environ.copy()
+    env["LD_LIBRARY_PATH"] = ":".join(p for p in paths if p)
+    env.setdefault("MXLOG_LEVEL", "1")
+    return env
+
+
+def _select_encoder(width: int, height: int) -> str:
+    explicit = (os.environ.get("ZL_H264_ENCODER", "auto") or "auto").strip().lower()
+    if explicit in ("libx264", "h264_mxenc"):
+        return explicit if (explicit != "h264_mxenc" or _mxenc_bin()) else "libx264"
+    # auto：有厂商 ffmpeg 就全分辨率走 VPU（720p/1080p/4K）；缺失/失败回退 libx264
+    if _mxenc_bin():
+        return "h264_mxenc"
+    return "libx264"
 
 
 def _first_mb_in_slice(nal: bytes) -> int:
@@ -130,6 +177,13 @@ class H264Encoder:
         self.bufsize_factor = min(4.0, max(0.5, self.bufsize_factor))
         self.threads = int(threads or self._env_int("WS_VIDEO_X264_THREADS", 2))
         self.threads = min(16, max(1, self.threads))
+        self.encoder = _select_encoder(width, height)
+        self.input_yuv = self.encoder == "h264_mxenc"
+        if self.encoder == "h264_mxenc":
+            if self.preset not in ("veryfast", "faster", "fast", "medium", "slow", "slower"):
+                self.preset = "veryfast"
+            if self.profile == "baseline":
+                self.profile = "high"
         # GOP 默认 0.8s：掉帧后最多 0.8s 靠关键帧恢复；比 0.4s 少一半 I 帧开销，
         # 同码率下 P 帧细节更多，画质更接近公开页 WebRTC。
         self._gop = max(1, int(round(self.fps * self.gop_seconds)))
@@ -149,6 +203,15 @@ class H264Encoder:
 
         self._sps = None
         self._pps = None
+        if self.encoder == "h264_mxenc":
+            self.profile = "high"
+            # 4K 的 vpue 原始流不带 SPS/PPS，用固定头兜底；
+            # 720p/1080p 的流自带 SPS/PPS，必须用流里的（否则 avcC 写成 4K，浏览器黑屏）。
+            if (self.width, self.height) == (2160, 3840):
+                self._sps = bytes.fromhex(
+                    "67640033ac131aa021c0786902000003000200000300641e2c4d40")
+                self._pps = bytes.fromhex("68ee05f2c0")
+                self._try_config()
         # 已写入 ffmpeg 的帧序号（FIFO），用于把输出的 AU 和输入帧对上，
         # 让音频门控以「这帧视频真的发出去了」为准。
         self._inflight = collections.deque()
@@ -172,26 +235,48 @@ class H264Encoder:
         self._loop = loop
         self._async_q = asyncio.Queue(maxsize=60)
 
-        args = [
-            _ffmpeg_bin(), "-hide_banner", "-loglevel", "warning",
-            "-f", "rawvideo", "-pix_fmt", "bgr24",
-            "-s", "%dx%d" % (self.width, self.height),
-            "-r", str(self.fps), "-i", "pipe:0",
-            "-c:v", "libx264", "-preset", self.preset, "-tune", "zerolatency",
-            "-threads", str(self.threads),
-            "-profile:v", self.profile, "-pix_fmt", "yuv420p",
-            "-g", str(self._gop), "-keyint_min", str(self._gop), "-sc_threshold", "0",
-            "-b:v", str(self.bitrate),
-            "-maxrate", str(max(self.bitrate, int(self.bitrate * self.maxrate_factor))),
-            "-bufsize", str(max(self.bitrate // 2, int(self.bitrate * self.bufsize_factor))),
-            "-f", "h264", "pipe:1",
-        ]
+        if self.encoder == "h264_mxenc":
+            level = "5.1" if self.width * self.height >= 5_000_000 else "4.2"
+            args = [
+                _mxenc_bin(), "-hide_banner", "-loglevel", "warning",
+                "-f", "rawvideo", "-pix_fmt", "yuv420p",
+                "-s", "%dx%d" % (self.width, self.height),
+                "-r", str(self.fps), "-i", "pipe:0",
+                "-c:v", "h264_mxenc", "-preset", self.preset,
+                "-profile:v", self.profile, "-level", level,
+                "-rc", "cbr", "-b:v", str(self.bitrate),
+                "-maxrate", str(max(self.bitrate, int(self.bitrate * self.maxrate_factor))),
+                "-bufsize", str(max(self.bitrate // 2, int(self.bitrate * self.bufsize_factor))),
+                "-g", "25", "-bf", "0", "-pix_fmt", "yuv420p",
+                "-bsf:v", "dump_extra",
+                "-f", "h264", "pipe:1",
+            ]
+            env = _mxenc_env()
+        else:
+            args = [
+                _ffmpeg_bin(), "-hide_banner", "-loglevel", "warning",
+                "-f", "rawvideo", "-pix_fmt", "bgr24",
+                "-s", "%dx%d" % (self.width, self.height),
+                "-r", str(self.fps), "-i", "pipe:0",
+                "-c:v", "libx264", "-preset", self.preset, "-tune", "zerolatency",                "-threads", str(self.threads),
+                "-profile:v", self.profile, "-pix_fmt", "yuv420p",
+                "-g", str(self._gop), "-keyint_min", str(self._gop), "-sc_threshold", "0",
+                "-b:v", str(self.bitrate),
+                "-maxrate", str(max(self.bitrate, int(self.bitrate * self.maxrate_factor))),
+                "-bufsize", str(max(self.bitrate // 2, int(self.bitrate * self.bufsize_factor))),
+                "-f", "h264", "pipe:1",
+            ]
+            env = None
+        logger.info("[ws-h264] encoder=%s %dx%d@%d bitrate=%d profile=%s preset=%s",
+                    self.encoder, self.width, self.height, self.fps,
+                    self.bitrate, self.profile, self.preset)
         self._proc = subprocess.Popen(
             args,
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             bufsize=0,
+            env=env,
             # 独立进程组：ffmpeg 有时会派生子进程，按组回收才不会有残留进程继续吃 CPU
             start_new_session=True,
         )
@@ -307,7 +392,12 @@ class H264Encoder:
                         bgr = cv2.resize(
                             bgr, (self.width, self.height), interpolation=cv2.INTER_AREA
                         )
-                    self._proc.stdin.write(bgr.tobytes())
+                    if self.input_yuv:
+                        # VPU 编码器直接吃 yuv420p：管道数据减半，4K 下从 ~18fps 提到 ~30fps
+                        data = cv2.cvtColor(bgr, cv2.COLOR_BGR2YUV_I420)
+                    else:
+                        data = bgr
+                    self._proc.stdin.write(data.tobytes())
                     self.feeder_writes += 1
                     with self._inflight_lock:
                         self._inflight.append(seq)

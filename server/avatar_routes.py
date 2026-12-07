@@ -141,9 +141,10 @@ async def create_avatar_task(request):
         skip_base = _as_bool(params.get('skip_base'), False)
         base_exists = os.path.isdir(os.path.join(save_path, avatar_id, 'full_imgs'))
         if not (skip_base and base_exists):
-            max_mem_gb = float(os.environ.get('AVATAR_MAX_BASE_MEMORY_GB', '6'))
+            max_mem_gb = float(os.environ.get('AVATAR_MAX_BASE_MEMORY_GB', '3'))
             frames = base_frames_from_actions(info, actions_obj)
-            mem = estimate_base_memory(frames, effective['work_width'], effective['work_height'])
+            mem = estimate_base_memory(frames, effective['work_width'], effective['work_height'],
+                                       face_side=effective.get('img_size'))
             if max_mem_gb > 0 and mem > max_mem_gb * 1024 ** 3:
                 return _fail(
                     f"预计基座/动作帧常驻内存约 {mem / 1024 ** 3:.1f}GB，超过限制 {max_mem_gb:.1f}GB；"

@@ -285,10 +285,8 @@ def load_avatar(avatar_id):
     input_latent_list_cycle = torch.load(latents_out_path)
     with open(coords_path, 'rb') as f:
         coord_list_cycle = pickle.load(f)
-    frame_list_cycle = None
-    input_img_list = glob.glob(os.path.join(full_imgs_path, '*.[jpJP][pnPN]*[gG]'))
-    input_img_list = sorted(input_img_list, key=lambda x: int(os.path.splitext(os.path.basename(x))[0]))
-    frame_list_cycle = read_imgs(input_img_list)
+    from server.avatar_frames import open_frame_store
+    frame_list_cycle = open_frame_store(avatar_path, name=f"full:{avatar_id}")
     with open(mask_coords_path, 'rb') as f:
         mask_coords_list_cycle = pickle.load(f)
     input_mask_list = glob.glob(os.path.join(mask_out_path, '*.[jpJP][pnPN]*[gG]'))
