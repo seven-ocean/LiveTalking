@@ -29,6 +29,24 @@ cv2.setNumThreads(1)
 BIN_H264 = 0x03  # WS 二进制消息：0x03 + flags(1) + AVCC(4 字节长度前缀的 NAL)
 
 
+def h264_level(width: int, height: int, fps: int = 25) -> str:
+    """按宏块数选 H.264 level（不能只看像素数）。
+
+    1446x2572 只有 3.7MP，但宏块 91x161=14651，超过 Level 4.2 的 MaxFS=8704；
+    客户端硬解遇到超规格帧会停解，表现为 5s 没新帧后触发看门狗重连。
+    Level 4.2: MaxFS 8704 / MaxMBPS 522240；5.0: 22080 / 589824；5.1: 36864 / 983040。
+    """
+    mb_w = (int(width) + 15) // 16
+    mb_h = (int(height) + 15) // 16
+    mb = mb_w * mb_h
+    mbps = mb * max(1, int(fps))
+    if mb <= 8704 and mbps <= 522240:
+        return "4.2"
+    if mb <= 22080 and mbps <= 589824:
+        return "5.0"
+    return "5.1"
+
+
 def _ffmpeg_bin() -> str:
     explicit = os.environ.get("WS_FFMPEG_BIN", "")
     if explicit and os.path.isfile(explicit):
@@ -236,7 +254,7 @@ class H264Encoder:
         self._async_q = asyncio.Queue(maxsize=60)
 
         if self.encoder == "h264_mxenc":
-            level = "5.1" if self.width * self.height >= 5_000_000 else "4.2"
+            level = h264_level(self.width, self.height, self.fps)
             args = [
                 _mxenc_bin(), "-hide_banner", "-loglevel", "warning",
                 "-f", "rawvideo", "-pix_fmt", "yuv420p",

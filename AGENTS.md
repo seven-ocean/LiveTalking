@@ -49,9 +49,51 @@ python3 tests/test_sdp_sanitize.py
   动作帧必须与基座同尺寸（`avatar.json` 的 `work_width/work_height`）。
 - `wav2lip_384`（4K/近景）：独立模型类型，`img_size=384`，权重
   `models/wav2lip/wav2lip384.pth`（507 key，SAM + conv_384，即 hyfevian/wav2lip384 官方权重），模块
-  `avatars/wav2lip_384_avatar.py`；贴回走 `avatars/face_mask.py`：dlib 68 点脸轮廓（0..17）+
-  下巴以下 neck-lower 扩展 + `GaussianBlur(31,15)` + 核心区 mean/std 色差 + `cv2.blendLinear`；
-  合成前对 bbox **底部左右外角**（x 外 20%、30px 渐隐）加软窗口，避免绿幕底角被模型输出压暗成黑影；
+  `avatars/wav2lip_384_avatar.py`；贴回走 `avatars/face_mask.py`。
+  **2026-12-07 起 384 默认走官方快速路径 `MaskBlender.blend_384`**：dlib/mask 在 **384×384 预测脸**
+  上做（不是 4K bbox），脸轮廓 + 脖子扩展 + 眼/鼻孔 + 底角窗口都在 384 上算，`GaussianBlur(31,15)`、
+  mask resize 到 bbox、逐通道 mean/std 后 `cv2.blendLinear`；`_lip_match`/`_add_detail` 默认关闭。
+  目标 `paste ≤30ms`、`fps≥24`；4K 实测 `pblend≈25ms`、`paste≈30ms`。旧的 4K bbox 复杂掩码
+  55~64ms/帧会丢帧冻结，只保留给 256/96 或 A/B。
+  384 形象必须有 **`coords_384.pkl`（和 `face_imgs_384` 同一套裁剪）**；缺失时 `load_avatar`
+  会回退 `coords.pkl`（256 坐标），导致人脸/贴回错位。2026-12-07 起 1080p 与 4K 都改成
+  **padded 裁剪**：`face_imgs_384` 与 `coords_384.pkl` 用同一套 padded 坐标重裁（1080p 保留下巴 18px、
+  4K 保留 36px）；tight 人脸 + padded 坐标混用会把人脸拉伸，现场表现为“面部变形”。
+  4K 旧 tight 备份在 `face_imgs_384.bak-tight-20261207-182246` / `coords_384.pkl.bak-tight-20261207-182246`，
+  只能成对使用。`face_mask` 的 dlib 在 `LipReal384.__init__` 预热，避免第一句话第一帧 500~700ms 尖峰。
+  **形象级 mask/mel（2026-12-07 现场调参）**：`avatar.json` 的
+  `effective_params.wav2lip_mask` 控制贴回：`official` = 官方 FaceStabilizer 脸轮廓（不加脖子/眼鼻/
+  底角窗口，4K 上会面部变形，已弃用）；`fast`/缺省 = 带脖子/眼鼻/底角窗口（1080p/4K 当前都用 fast）。
+  `effective_params.wav2lip384_mel_scale` 按形象调张嘴幅度：**2026-12-07 22:19 现场试参：
+  1080p 与 4K 都设为 1.0**（写在各自 `avatar.json`，不是仅 launch）。
+  人脸 padding：**4K = 8px，1080p = 1px**（都从 tight coords 向下扩，成对重裁
+  `face_imgs_384`/`coords_384`；不是 18/36px）。1.0 是现场试嘴幅度的值，若嘴太大再按端微调。
+  2026-12-07 17:42 之前 1080p 用的是 **`wav2lip` 256**（备份 `avatar.json.bak-384-20261207-174245`），
+  现场认为那一版嘴幅度合适；384 官方权重按 mel×1.25 训练，嘴幅度天生更大，只能靠 mel scale 往回收。
+  **4K 输出与码率（2026-12-07 现场定标）**：`effective_params.webrtc_scale=1.0` 保留原生
+  2160×3840；码率 `webrtc_4k_bitrate=37000`/`webrtc_4k_min_bitrate=18000`。
+  **编码器没有被替换**：WebRTC/WS 日志仍是 `h264_mxenc`（沐曦 VPU），`preset/threads`
+  只是通用参数，mxenc 会忽略 x264 线程设置；没有回退 libx264。
+  **37M 码流本身是好的**：用 `ZL_MXENC_DUMP` 把 mxenc 原始 NAL 落盘，`ffmpeg -f h264`
+  直接解 **373 帧 / 0 错误**。PS 自带 CLI（aiortc/ffmpeg）在 37M 下会报
+  `avcodec_send_packet Invalid data`，这是**测试客户端 RTP/组装路径的限制**，不能据此判定
+  桌面 Chromium 硬解失败；12M 下 CLI 正常，只说明 CLI 对高码率更挑。
+  4K 固定 SPS 已确认**没有 HRD**（High 5.1、2160×3840、ref=1）；4K vpue 原始流不带 SPS/PPS，
+  `rtc_mxenc.py` 已改为**每个 IDR 都补发 SPS/PPS**，晚加入/丢包后 1s 内可恢复。
+  `-bufsize` 已恢复 18:17 基线 `max(bitrate//2, 1MB)`（不再封顶 6MB）。桌面端若 37M 仍软解/卡，
+  先看 `decoder=` 与 WebRTC/WS 模式；退回 12M/7M 只作为临时兜底。
+  **4K/1080p 人脸（2026-12-07 22:19 现场定）**：4K 用 **8px** 下巴、1080p 用 **1px**
+  （都从 tight coords 向下扩，成对重裁；不是 18/36px）。4K 首帧 bbox `(746,1265,919,1339)`，
+  尺寸 420×515；1080p `(374,626,459,669)`，尺寸 210×252。4K 37M/scale1.0 待机实测
+  `fps=24.7`、`vbps≈36.6M`、`vgap=40ms`、`vdrop=0`；贴回 paste 以讲话 `[perf]` 为准。
+  备份：`face_imgs_384.18px-*`/`coords_384.pkl.18px-*`，`face_imgs_384_12px`/`_6px`。
+  备份：18px 源目录 `face_imgs_384_18px`、`coords_384_18px.pkl`；36px 备份
+  `face_imgs_384.36px-*`/`coords_384.pkl.36px-*`；tight 备份 `face_imgs_384.tight-restored-*`。
+  如果 18px 仍觉得脸长，先对比待机（无口型）与说话画面，确认是 4K 源/显示比例还是贴回；不要再直接上 36px。
+  以下旧描述保留给 256/96 的 `blend` 路径和 A/B：
+  旧 4K bbox 路径：dlib 68 点脸轮廓（0..17）+ 下巴以下 neck-lower 扩展 + `GaussianBlur(31,15)` +
+  核心区 mean/std 色差 + `cv2.blendLinear`；合成前对 bbox **底部左右外角**（x 外 20%、30px 渐隐）
+  加软窗口，避免绿幕底角被模型输出压暗成黑影；
   底部收边放在 `GaussianBlur` **之后**，fade 自适应（`min(13, max(2, h - chin_y))`）避免把贴近底边的下巴压掉；
   同时挖掉双眼/眉毛孔（保留原眼）并把原帧高频纹理回填到脸颊/下颌外侧（避开嘴和下巴），
   解决模型输出无皮肤纹理导致的“脸颊糊/贴图感”（实测脸颊 Laplacian 4–7 → 12–13）。
@@ -70,8 +112,9 @@ python3 tests/test_sdp_sanitize.py
   bs4 的 160ms 突发会顶到阈值），启动自检失败自动回退 1。ONNX/MRT 的 SAM ReduceMax 在 batch>=2
   会崩，ONNX 用“按样本拆 SAM reduce”的静态 batch 模型（`wav2lip384_bs4.onnx`）。
 - 能力中心 Human（capability 4001）新增 384 专属 launch 参数：
-  `wav2lip384_batch`（默认 4）、`wav2lip384_use_onnx`（默认 true）、`wav2lip384_onnx_path`
-  （默认 bs4 模型）。256 仍用 `batch_size`/`use_onnx`；`img_size` 由模型名固定，不读 capability。
+  `wav2lip384_batch`（默认 4）、`wav2lip384_use_onnx`（默认 true）、`wav2lip384_onnx_path`、
+  `wav2lip384_mel_scale`（默认 1.0；官方 1.25 会放大张口，现场按形象在 0.8~1.3 微调）。
+  256 仍用 `batch_size`/`use_onnx`；`img_size` 由模型名固定，不读 capability。
   `app.py` 启动时读 `runtime/conf/zl-talking.launch.json`，env `ZL_WAV2LIP384_*` 作为兜底。
   不拆 capability 记录；只有 384 需要独立计费/智能体时才拆。
 - 工作台 `web/avatar-studio.html` 会按工作分辨率给出模型大小建议并可一键采用：
@@ -83,9 +126,13 @@ python3 tests/test_sdp_sanitize.py
   失败回退 PyTorch。适合 720p 全身/远景、小人脸；96 ONNX 在 batch 16 正常，不覆盖/不影响
   现有 `wav2lip`/`wav2lip_384`。
 - 内存保护：`server/avatar_frames.py` 的 FrameStore 把 `full_imgs` 落盘为 `full_imgs_rt/*.jpg`，
-  运行时按需解码 + 预取（`ZL_AVATAR_FRAME_BUFFER` 默认 40 帧、`ZL_AVATAR_FRAME_WORKERS` 默认 2），
+  运行时按需解码 + 预取（`ZL_AVATAR_FRAME_BUFFER` 默认 60 帧、`ZL_AVATAR_FRAME_WORKERS` 默认 4），
   常驻内存与视频时长无关；4K 单套约 2GB。`ZL_AVATAR_FRAME_STORE=0` 回退旧的整段读入。
   `AVATAR_MAX_BASE_MEMORY_GB`（默认 3）按运行时缓存估算。
+  **FrameStore 是滑动方向缓存**：`__getitem__` 在索引跳变时会翻转预取方向并清空 pending。
+  渲染循环里**禁止每帧访问 `frame_list_cycle[0]` 之类的固定旧索引**（原 4K 缩放取原始宽度就是这么写的），
+  否则方向每帧翻转、预取队列被反复清空，4K 会掉到 12~14fps、`vdrop` 暴涨、声音正常画面卡。
+  原始宽度/高度在 `process_frames` 循环外取一次（已在 2026-12-07 修复）。
 - 4K 形象：运行时保持 2160×3840；**默认用 384 的 `wav2lip_384`**（`face_imgs_384`），
   贴回走脸轮廓+脖子掩码（`avatars/face_mask.py`），掩码外保留 4K 原帧。
   需要回退 256 时 `scripts/migrate_avatar_runtime.py --faces-256` 显式切回 `wav2lip`。
@@ -96,6 +143,19 @@ python3 tests/test_sdp_sanitize.py
   Chromium 拿不到首帧参数，表现为「等待首帧画面」）；厂商 ffmpeg 需要
   `runtime/lib/libxcb-shape.so.0` 和 `/opt/maca` 的 `LD_LIBRARY_PATH`。
   4K H.264 目标 37Mbps / 最低 18Mbps，1080p 8Mbps / 最低 4Mbps。
+- **H.264 level 按宏块数选**（`server/ws_h264.py::h264_level`，`rtc_mxenc` 复用）：
+  1080p/1072×1920 = 8160 MB → 4.2；1446×2572 = 14651 MB 超过 4.2 的 MaxFS(8704) → **5.0**；
+  2160×3840 = 32400 MB → 5.1。原来只按像素 5MP 判断，1446×2572 误标 4.2，
+  客户端硬解遇到超规格帧会停解，桌面端 5s 无新帧就触发看门狗重连——表现为“画面老中断”。
+- **WS 兜底通道编码（2026-12-07）**：`server/ws_video.py` 的 libx264 原来固定 2 线程，
+  1080p 实测只能编 14fps（目标 25fps），WS 槽一次会话丢 800 帧、客户端 `decodeFps=1`，
+  现场表现为待机/句间回退到 WS 时一顿一顿。现在按输出面积给线程（≥1080p 6 线程、
+  ≥3MP 8 线程，`WS_VIDEO_X264_THREADS` 可覆盖）；码率从 `0.18bpp` 降到 `0.10bpp`
+  （1080p≈5M、1440p≈8M、4K≈16M，`WS_VIDEO_BITRATE` 可覆盖）。验收看 `[ws-stats]`：
+  `enc.threads`、`aus_sent/5s` 应≈fps×5，`ws_slot.drops` 不再持续增长。
+  **桌面端会在每句 TTS 后主动 `webrtc.release` 再 prewarm/bind 新 session**，
+  服务端日志里的 `Connection state is closed` 属客户端主动释放，不是 ICE 失败；
+  句间/待机画面由 WS 兜底，因此 WS 编码性能直接影响待机观感。
 - ffmpeg 进程名：`runtime/bin/` 下 `zl-ws-x264` / `zl-ws-mxenc` / `zl-rtc-mxenc` /
   `zl-avatar-norm` / `zl-flv-push` / `zl-flv-x264` 是 ffmpeg 的软链，ps/top 一眼可辨；
   新增/修改 ffmpeg 启动点时保持“别名优先”。`rtc_mxenc` 必须在 PC/session 关闭时
@@ -103,9 +163,26 @@ python3 tests/test_sdp_sanitize.py
 
 - 迁移：`scripts/migrate_avatar_runtime.py --root data/avatars` 生成 `full_imgs_rt`，
   4K 默认生成并切到 384（`wav2lip_384`）；`--faces-256` 才切回 256。幂等，不删除原 `full_imgs`/`face_imgs`。
-- 两套模型常驻：`runtime/conf/talk-perf.env` 设 `export ZL_MODEL_IDLE_RELEASE_SECONDS=0`
-  （否则默认 180s 空闲回收会把另一套模型踢掉）；`TALK_MODEL_SWITCH_MODE=auto` 在内存/显存
-  充足时 keep，两套同时常驻；不足才进程级重启。
+- 模型常驻/切换：`runtime/conf/talk-perf.env` 设 `export ZL_MODEL_IDLE_RELEASE_SECONDS=0`。
+  **本机 48GB 当前：`TALK_MODEL_SWITCH_MODE=auto` + `ZL_WAV2LIP384_ONNX=1`（ONNX bs4）
+  + `ZL_AVATAR_FRAME_WORKERS=8` + `ZL_AVATAR_FRAME_BUFFER=40` + `ZL_AVATAR_CACHE_MAX=1`**。
+  4K 12px + ONNX 加载后 cgroup≈46.6/48G（匿名 36.4G，缓存 9.5G），OOM kill 仍 7 次；
+  缓存 40/1 是为了避免 4K+1080p 两套帧同时驻留顶到上限。keep 不可用（曾 7 次 OOM）。
+  **客户大内存机（建议 ≥64GB）**：改 `TALK_MODEL_SWITCH_MODE=keep` 并打开
+  `ZL_WAV2LIP384_ONNX=1` 保 384 推理速度；keep 模式也加了保险——加载新模型前若显存/内存
+  低于安全余量，仍会降级为进程级重启，宁可断一次也不让服务被 OOM 杀掉。
+- 形象 LRU（已实装，`app.py::_evict_avatars`）：数量上限 `ZL_AVATAR_CACHE_MAX`（默认 2）、
+  内存护栏 `ZL_AVATAR_MEM_HIGH_PCT`（默认 80%，**按 cgroup current 而不是本进程 RSS**，
+  高压时只保留 1 套形象）、空闲 `ZL_AVATAR_IDLE_EVICT_SECONDS`（默认 300s）；
+  正在会话使用的形象不淘汰。加载新形象前会先同步淘汰一轮，避免两套 4K 帧同时驻留。
+  模型权重另有 `_release_idle_model_runtimes()`（`ZL_MODEL_IDLE_RELEASE_SECONDS`，
+  restart 模式靠进程退出释放，本机设 0）。
+- `scripts/ops.sh status`：内存列按**进程树 RSS**汇总，按中文显示宽度对齐；
+  页脚输出 cgroup `current/max`、anon、file cache 和累计 `OOM kill` 次数。
+  排查“是不是爆内存”先看这一行，不要用 `free`（容器里 `free` 显示的是宿主机）。
+- `scripts/ops.sh status` 已带内存列：每个服务按**进程树 RSS**汇总（wrapper 的子进程算在内），
+  页脚输出 cgroup `current/max`、anon、file cache 和累计 `OOM kill` 次数。
+  排查“是不是爆内存”先看这一行，不要用 `free`（容器里 `free` 显示的是宿主机）。
 - `data/tmp` 上传/归一化文件在任务结束后清理；超过 24h 的残留由 `cleanup_stale_tmp()` 清理。
 
 ## SDP 不变量（非常重要）
@@ -135,25 +212,38 @@ python3 tests/test_sdp_sanitize.py
     表现为画面冻结、zl-ai `/humanaudio` 报 `session not found`。
   - `/stop_session` 必须 `drop_session_pcs()`，否则 track 会重新拉起 render 循环。
 
-## 音画同步（2026-12-04）
+## 音画同步（2026-12-07：视频批次先就绪、音频后释放）
 
-- `PlayerStreamTrack` 的队列元素带 `pushed_at`；`recv()` 每次先丢队头“排队超过阈值”的旧帧，
-  丢帧时同步推进 `_video_ts`/`_audio_pts`（时间轴跳过这段内容），避免视频比音频晚 1–2s。
-  - 阈值：`ZL_WEBRTC_VIDEO_MAX_LAG_SECONDS`（默认 0.20s）、`ZL_WEBRTC_AUDIO_MAX_LAG_SECONDS`（默认 0.30s）；
-  - 只丢“已经旧了”的帧：正常推理批次是同一时刻 push 的，不会被误丢；
-  - 视频起播等音频最多 **0.5s**（原 1.5s 会积压 30+ 帧，起播即落后 1.2s）；
-  - 日志 `[sync] video/audio drop stale=N`，稳态应只在起播出现一次。
-- WS 降级通道 `_FifoSlot.drop_older()` 同步处理，阈值 `ZL_WS_VIDEO_MAX_LAG_SECONDS`（默认 0.20s），
+- **音频生产独立线程**：`audio_producer()` 以 20ms/帧实时跑 `asr.run_step()`，只采集音频 + 算特征，
+  不再逐帧推播放轨。`inference()` 每批**先**把预测视频帧入 `res_frame_queue`，**再**把该批
+  `audio_frames` 通过 `_push_audio_frames()` 推播放轨。这样固定话术/长句不会出现“音频播完、嘴才动”。
+- **batch 必须小**：`wav2lip`（256）在 `app.py` 强制 `batch_size=4`（384 本来就是 4）。batch=16 时
+  一轮音频采集 640ms，视频批次在批边界会空 600~800ms（`fwait max` 实测 822ms），视频队列被抽空；
+  batch=4 后 `fwait max` 降到 ~150ms，`vdrop=0`、`dup=0`。
+- **音频队列固定小水位**：`PlayerStreamTrack` 音频队列 25 帧（≈500ms），满了阻塞 `put` 背压；
+  不再出现 runway 的 `aq=100`（2s）长期积压。启动/重连清掉历史静音积压。
+- **视频按音频播放头追赶**：`_catch_up_video()` 用 `_audio_media_time` 对比 `_video_ts/90000`，
+  落后超过 `ZL_WEBRTC_VIDEO_MAX_LAG_SECONDS`（默认 **0.12s**，原 0.20/0.30）就跳帧并推进时间轴；
+  对所有模型生效，不再只对 384、也不再用 `pushed_at` 入队年龄（batch 突发会误判）。
+- **生产端丢帧记账**：`res_frame_queue` 满时丢最旧预测帧，`note_video_dropped()` 推进
+  `_video_producer_skips`，播放轨跳过对应媒体时间；视频队列不会反压音频/贴回。
+- **首帧对齐**：音频/视频都等各自首帧入队（`_play_started`，最多 0.5s）再同时起播。
+- **补帧限制**：`frame_pace=fill` 只在**待机**且上一帧刚发出 ≤80ms 时补一帧；`speaking` 状态
+  一律不补，队列空就等真实帧，否则视频内容被拉慢，声音播完嘴巴还在动。日志 `[sync] video skip=N lag=Xms`。
+- WS 降级通道 `_FifoSlot.drop_older()` 仍按 `ZL_WS_VIDEO_MAX_LAG_SECONDS`（默认 0.20s）处理，
   日志 `[sync] ws video drop stale=N`；`[ws-stats]` 里 `feed_stale_dropped` 可查。
-- 不要用“清空整队/按 qsize 丢帧”替代：会误伤 batch=16 的正常突发，导致画面跳段。
+- 不要改回“音频先推、视频后到”或“batch=16 大突发”：前者固定话术必现嘴慢，后者批边界必冻。
 
 ## WebRTC 码率护栏（2026-11-24）
 
 - 参数来源：AI 能力中心 → human（数字人推理）→ `default_params.launch`
   （`webrtc_bitrate`/`webrtc_min_bitrate` kbps，`webrtc_bitrate_cap_factor`、
-  `webrtc_maxrate_factor`、`webrtc_bufsize_ms`），保存后写 `runtime/conf/zl-talking.launch.json`。
+  `webrtc_maxrate_factor`、`webrtc_bufsize_ms`，以及分档
+  `webrtc_4k_bitrate`/`webrtc_4k_min_bitrate`、`webrtc_1080p_bitrate`/`webrtc_1080p_min_bitrate`、
+  `webrtc_720p_bitrate`/`webrtc_720p_min_bitrate`），保存后写 `runtime/conf/zl-talking.launch.json`。
   `app.py` **优先 CLI，其次直接读该 launch.json**（客户现场 ops.sh 可能未更新，不要去覆盖客户的启动脚本），
-  再回落环境变量/代码默认。改完需重启 zl-talking。
+  再回落环境变量/代码默认。旧 `webrtc_bitrate=4000` 不能压住 4K/1080p：低于该档下限时自动用分档默认
+  （4K 37/18M、1080p 8/4M、720p 2.5/1.2M）。改完需重启 zl-talking。
 - `server/rtc_bitrate_guard.py` 是运行时 monkeypatch（aiortc 1.14.0）：
   - `target_bitrate` setter 夹在 `[最低码率, 目标 × 上探倍数]`，REMB 不能再顶到 4.5M；
   - 编码器重建时给 libx264 设 `maxrate = 上限 × 峰值倍数`、`bufsize = 上限 × 窗口`；

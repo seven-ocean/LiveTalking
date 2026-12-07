@@ -27,8 +27,8 @@ from utils.logger import logger
 FRAME_STORE_ENABLED = os.environ.get("ZL_AVATAR_FRAME_STORE", "1").strip().lower() not in (
     "0", "false", "off", "no",
 )
-FRAME_CACHE_DEFAULT = int(os.environ.get("ZL_AVATAR_FRAME_BUFFER", "40"))
-FRAME_WORKERS_DEFAULT = int(os.environ.get("ZL_AVATAR_FRAME_WORKERS", "2"))
+FRAME_CACHE_DEFAULT = int(os.environ.get("ZL_AVATAR_FRAME_BUFFER", "60"))
+FRAME_WORKERS_DEFAULT = int(os.environ.get("ZL_AVATAR_FRAME_WORKERS", "4"))
 FRAME_WAIT_SECONDS = float(os.environ.get("ZL_AVATAR_FRAME_WAIT", "0.1"))
 JPEG_QUALITY = int(os.environ.get("ZL_AVATAR_JPEG_QUALITY", "92"))
 RT_DIR_NAME = "full_imgs_rt"

@@ -34,7 +34,8 @@ AUDIO_PTIME = 0.020  # 20ms audio packetization
 VIDEO_CLOCK_RATE = 90000
 # 视频/音频队列允许的最大“排队年龄”；超过就丢旧帧追时间，避免视频比音频晚 1~2 秒。
 # 只丢已经旧了的帧：正常推理批次的 pushed_at 是同一时刻，不会被误丢。
-WEBRTC_VIDEO_MAX_LAG = float(os.environ.get("ZL_WEBRTC_VIDEO_MAX_LAG_SECONDS", "0.30"))
+# 视频允许落后音频的最大时长；超过就跳帧追赶。默认 120ms（原 300ms 稳态就能看出嘴慢）。
+WEBRTC_VIDEO_MAX_LAG = float(os.environ.get("ZL_WEBRTC_VIDEO_MAX_LAG_SECONDS", "0.12"))
 WEBRTC_AUDIO_MAX_LAG = float(os.environ.get("ZL_WEBRTC_AUDIO_MAX_LAG_SECONDS", "0.30"))
 VIDEO_PTIME = 0.040 #1 / 25  # 30fps
 VIDEO_TIME_BASE = fractions.Fraction(1, VIDEO_CLOCK_RATE)
@@ -74,30 +75,16 @@ class PlayerStreamTrack(MediaStreamTrack):
         super().__init__()  # don't forget this!
         self.kind = kind
         self._player = player
-        # 旧帧追帧只用于 4K/wav2lip_384 的视频；256/96 是 batch=16 突发，
-        # 用 0.3s 年龄阈值会把每批尾部误判成积压（音频断流/画面顿）。
-        self._allow_stale_drop = (
-            kind == 'video' and str(getattr(player, 'model_name', '') or '') == 'wav2lip_384'
-        )
-        # 视频帧是 720x1280x3 ≈ 2.7MB，队列上限直接决定每会话的内存占用：
-        # 原为 100 帧 ≈ 270MB/会话，且 ICE 连不上时这条队列**没人消费、长期占满**
-        # （叠加 WS 通道的队列后约 350MB/会话，两路就把 64GB 挤爆 → 进程被 OOM 杀）。
-        # 但也不能太小：渲染是**每轮一次性推 batch_size(16) 帧**的突发，
-        # 上限必须 ≥ 突发长度，否则每轮被截断（实测 10 帧上限把 25fps 打成 18fps）。
-        # 24 帧 = 一轮突发 + 余量 + 约 1s 缓冲 ≈ 65MB/会话；
-        # 提到 32 帧（≈86MB/会话）容纳两轮突发，降低网络抖动时的丢帧。
+        # 音频固定小队列（25 帧 ≈ 500ms）：音频是主时钟，不能像 runway 那样积压 100 帧（2s）。
+        # 视频队列 24/64；视频落后由“音频播放头 vs 视频媒体时间”跳帧追赶，不再用入队年龄。
         try:
             _pm = str(getattr(player, 'pacing_mode', '') or '')
         except Exception:
             _pm = ''
-        # 默认（legacy/official）保持原值 24；sync25 用 20（同频后无需更大）。
         if kind == 'video':
-            if _pm == 'runway':
-                _vmax = 64          # 全画幅一帧约 2.7MB，64 帧 ≈ 173MB/会话
-            else:
-                _vmax = 20 if _pm == 'sync25' else 24
+            _vmax = 64 if _pm == 'runway' else 24
         else:
-            _vmax = 30 if _pm == 'sync25' else 100
+            _vmax = 25
         self._queue = queue.Queue(maxsize=_vmax)
         self.timelist = [] #记录最近包的时间戳
         self.current_frame_count = 0
@@ -120,37 +107,55 @@ class PlayerStreamTrack(MediaStreamTrack):
     _start: float
     _timestamp: int
 
-    def _drop_stale(self, max_age: float):
-        """丢掉队头超过 max_age 的旧帧（起播/卡顿积压），返回 (dropped, last_seq, samples, lag)。
+    def _catch_up_video(self):
+        """按音频播放头丢弃迟到的视频帧；生产端丢帧用 skip 计数器补齐时间轴。
 
-        lag 是被丢弃帧里最老那帧的实际排队时长（秒），用于日志判断是否真的在积压。
-        只动「已经旧了」的帧；正常推理批次是同一时刻 push 的，pushed_at 很新，不会被误丢。
+        旧实现按 pushed_at 年龄丢帧：batch 突发时会把同一批的尾部误判成积压，
+        而且稳态允许 300ms 滞后。这里改成“音频已经播到哪里，视频媒体时间必须追上”，
+        对所有模型生效，稳态滞后压到 120ms 以内。
         """
-        if max_age <= 0:
-            return 0, -1, 0, 0.0
-        now = time.monotonic()
+        player = self._player
+        fps = max(1, int(getattr(player, 'video_fps', 25) or 25))
+        step = int(round(VIDEO_CLOCK_RATE / fps))
+        if not hasattr(self, '_video_ts'):
+            return 0
+        # 生产端因 res_frame_queue 满丢弃的帧：直接推进媒体时间轴，避免嘴型内容落后。
+        skips = int(getattr(player, '_video_producer_skips', 0) or 0)
+        if skips > 0:
+            player._video_producer_skips = 0
+            self._video_ts += skips * step
+            self.current_frame_count += skips
+            self._start = time.time() - self.current_frame_count / fps
+
+        audio_media = float(getattr(player, '_audio_media_time', 0.0) or 0.0)
+        if audio_media <= 0:
+            return skips
+
+        threshold = WEBRTC_VIDEO_MAX_LAG
         dropped = 0
         last_seq = -1
-        samples = 0
-        lag = 0.0
+        last_lag = 0.0
         q = self._queue
         with q.mutex:
             while len(q.queue) > 1:
-                item = q.queue[0]
-                ts = item[3] if isinstance(item, tuple) and len(item) >= 4 else now
-                age = now - ts
-                if age < max_age:
+                media_time = self._video_ts / VIDEO_CLOCK_RATE
+                lag = audio_media - media_time
+                if lag <= threshold:
                     break
                 item = q.queue.popleft()
                 q.not_full.notify()
                 dropped += 1
-                lag = max(lag, age)
-                if isinstance(item, tuple):
-                    if len(item) >= 3 and isinstance(item[2], int) and item[2] >= 0:
-                        last_seq = max(last_seq, item[2])
-                    if self.kind == 'audio':
-                        samples += int(getattr(item[0], 'samples', 0) or 0)
-        return dropped, last_seq, samples, lag
+                last_lag = max(last_lag, lag)
+                if isinstance(item, tuple) and len(item) >= 3 and isinstance(item[2], int) and item[2] >= 0:
+                    last_seq = max(last_seq, item[2])
+                self._video_ts += step
+                self.current_frame_count += 1
+        if dropped:
+            self._start = time.time() - self.current_frame_count / fps
+            if last_seq >= 0 and last_seq > player.video_sent_seq:
+                player.video_sent_seq = last_seq
+            mylogger.info("[sync] video skip=%d lag=%.0fms", dropped, last_lag * 1000.0)
+        return skips + dropped
 
     async def next_timestamp(self) -> Tuple[int, fractions.Fraction]:
         if self.readyState != "live":
@@ -233,31 +238,19 @@ class PlayerStreamTrack(MediaStreamTrack):
 
     async def recv(self) -> Union[Frame, Packet]:
         self._player._start(self)
-        if self.kind == 'video' and not getattr(self, "_audio_gate_done", False):
-            # 唤醒后第一次出声：先等音频轨起播再出视频帧，最多 0.5s
-            # （原 1.5s 会让视频队列积压 30+ 帧，起播即落后 1.2s，音画不同步）
-            self._audio_gate_done = True
+        if not getattr(self, "_play_gate_done", False):
+            # 音频/视频都等到「首帧都入队」再起播，避免开头固定嘴慢。
+            self._play_gate_done = True
             try:
                 await asyncio.get_running_loop().run_in_executor(
-                    None, self._player._audio_started.wait, 0.5
+                    None, self._player._play_started.wait, 0.5
                 )
             except Exception:
                 pass
 
-        # 起播/卡顿积压：只对 384 视频丢超过阈值的旧帧（4K 起播曾积压 1.3s）。
-        # 音频一律不丢：720p/1080p 是 batch=16 的 640ms 突发，按年龄丢会切断音频。
-        if self.kind == 'video' and self._allow_stale_drop:
-            dropped, last_seq, _samples, lag = self._drop_stale(WEBRTC_VIDEO_MAX_LAG)
-            if dropped:
-                fps = max(1, int(getattr(self._player, 'video_fps', 25) or 25))
-                step = int(round(VIDEO_CLOCK_RATE / fps))
-                if hasattr(self, '_video_ts'):
-                    self._video_ts += dropped * step
-                    self.current_frame_count += dropped
-                    self._start = time.time() - self.current_frame_count / fps
-                if last_seq >= 0 and last_seq > self._player.video_sent_seq:
-                    self._player.video_sent_seq = last_seq
-                mylogger.info("[sync] video drop stale=%d lag=%.0fms", dropped, lag * 1000.0)
+        # 视频追赶：音频已经播到哪里，视频媒体时间必须追上；生产端丢帧用 skip 计数器补齐。
+        if self.kind == 'video':
+            self._catch_up_video()
 
         frame = None
         eventpoint = None
@@ -274,7 +267,12 @@ class PlayerStreamTrack(MediaStreamTrack):
                 except queue.Empty:
                     if self.kind == 'video' and getattr(self._player, 'frame_pace', False):
                         last = getattr(self, '_last_video_frame', None)
-                        if last is not None:
+                        last_at = getattr(self, '_last_video_sent_at', 0.0)
+                        # 讲话中不再重复旧嘴型：队列空就等真实帧，否则视频内容被拉慢，
+                        # 声音播完嘴巴还在动。待机时仍可补帧保流畅。
+                        if (last is not None
+                                and (time.monotonic() - last_at) <= 0.08
+                                and not self._player.is_speaking()):
                             self._player.dup += 1
                             item = (last, None, -1)
                             break
@@ -287,8 +285,8 @@ class PlayerStreamTrack(MediaStreamTrack):
                             # 音频固定 100ms 超时才补静音：0ms 会在词中间插零
                             #（实测会明显加重断字/电流音），所以补齐节拍只作用于视频。
                             _starve_deadline = now + 0.100
-                            self._audio_underrun += 1   # 断供“事件”计数（不是空轮询次数）
                         elif now >= _starve_deadline:
+                            self._audio_underrun += 1   # 只统计真正 >100ms 的断供
                             # 生产端暂时断供（推理抖动/换句间隙）：补 20ms 静音，别让音频轨停住。
                             # 停发会让接收端进入丢包隐藏（NetEq），听感就是电音/断续。
                             from av import AudioFrame as _SilentAudioFrame
@@ -321,6 +319,15 @@ class PlayerStreamTrack(MediaStreamTrack):
         if self.kind == 'video':
             self._player._webrtc_video_pull_ts = time.monotonic()
         if self.kind == 'audio':
+            # 新一句话/固定话术的第一帧音频：等第一帧说话视频推到播放轨后再放行，
+            # 避免 4K 首帧贴回慢时音频先播完、嘴才动。最多等 1.5s。
+            if eventpoint and eventpoint.get('status') == 'start':
+                try:
+                    await asyncio.get_running_loop().run_in_executor(
+                        None, self._player._speech_video_ready.wait, 1.5
+                    )
+                except Exception:
+                    pass
             # ── 音频时间戳必须按「采样数」单调推进，不能跟墙钟走 ──────────
             # 之前用 (now - start) * rate 当 pts：只要这一帧晚了 80ms，就把 start
             # 重置一次，时间戳随之跳变。接收端 NetEq 会看到一个个空洞，于是拼命
@@ -336,6 +343,8 @@ class PlayerStreamTrack(MediaStreamTrack):
             pts = self._audio_pts
             time_base = fractions.Fraction(1, rate)
             self._audio_pts += int(getattr(frame, 'samples', 0) or 0)
+            # 音频播放头（秒）：视频追赶的唯一参照，别用墙钟/入队年龄。
+            self._player._audio_media_time = pts / float(rate)
             # [诊断] 队列等待时间
             try:
                 _qw = max(0.0, time.monotonic() - _t_wait0)
@@ -354,6 +363,7 @@ class PlayerStreamTrack(MediaStreamTrack):
         # 记住最后一帧：?frame_pace=fill 时断供要复用同一帧（时间戳照常前进）
         if self.kind == 'video':
             self._last_video_frame = frame
+            self._last_video_sent_at = time.monotonic()
         frame.pts = pts
         frame.time_base = time_base
         if eventpoint and self._player is not None:
@@ -546,6 +556,17 @@ class HumanPlayer:
         self.flv_video_sent_seq = -1      # FLV 测试通道（默认关闭）
         self._dropped_seqs = collections.deque(maxlen=64)
         self._av_cond = threading.Condition()
+        # 首帧对齐：音频/视频都等各自首帧入队后再同时起播，避免开头固定嘴慢。
+        self._first_video_queued = threading.Event()
+        self._first_audio_queued = threading.Event()
+        self._play_started = threading.Event()
+        # 每句话/固定话术起播：等第一帧“说话视频”真的推到播放轨后再放音频，
+        # 避免 4K 首帧贴回慢时“话术播完嘴才动”。
+        self._speech_video_ready = threading.Event()
+        # 生产端因视频队列满丢掉的帧数；播放轨用它推进媒体时间轴。
+        self._video_producer_skips = 0
+        # 音频播放头（秒），视频追赶的唯一参照。
+        self._audio_media_time = 0.0
         self._webrtc_video_active = False
         # WebRTC 视频轨最近一次真正取帧的时间。判断「有没有人消费」不能只看
         # _webrtc_video_active：ICE 失败/页面切到 WS 后这个标志可能还挂着 True，
@@ -619,7 +640,7 @@ class HumanPlayer:
         self._burst_interval_sum = 0.0
         self._burst_max = 0
 
-    def push_video(self, frame):
+    def push_video(self, frame, seq=None):
         from av import VideoFrame
         self.produced_video += 1
         # [诊断] 推理是"按批突发"产出：统计每批帧数与批次间隔，判断 12 帧队列是否够用
@@ -646,12 +667,23 @@ class HumanPlayer:
                     fps = (self.produced_video - self._perf_last_v) / dt
                 self._perf_last_ts = now
                 self._perf_last_v = self.produced_video
+                _paste_n = int(getattr(self.__container, '_paste_n', 0) or 0)
+                _paste_avg = getattr(self.__container, '_paste_ms', 0.0) / max(1, _paste_n)
+                _paste_max = getattr(self.__container, '_paste_max', 0.0)
+                _fwait_n = int(getattr(self.__container, '_frame_wait_n', 0) or 0)
+                _fwait_avg = getattr(self.__container, '_frame_wait_ms', 0.0) / max(1, _fwait_n)
+                _fwait_max = getattr(self.__container, '_frame_wait_max', 0.0)
+                _parts_n = int(getattr(self.__container, '_paste_parts_n', 0) or 0)
+                _pstore = getattr(self.__container, '_paste_store_ms', 0.0) / max(1, _parts_n)
+                _presize = getattr(self.__container, '_paste_resize_ms', 0.0) / max(1, _parts_n)
+                _pblend = getattr(self.__container, '_paste_blend_ms', 0.0) / max(1, _parts_n)
                 mylogger.info(
                     "[perf] session=%s fps=%.1f produced_v=%d produced_a=%d sent_seq=%d "
                     "vq=%d aq=%d wsq=%d dropped=%d audio_sent=%d audio_drop=%d "
                     "asent=%d silence_fill=%d audio_underrun=%d dup=%d scale=%.2f vbps=%.0f vtb=%d vcap=%d kf=%d "
                     "aqMax=%d qWait=%.1f/%.1fms gap=%.1f/%.1fms burst=%.1f/%.0f "
-                    "vgap=%.1f/%.1fms enc=%.1f/%.1fms",
+                    "vgap=%.1f/%.1fms enc=%.1f/%.1fms vskip=%d vdrop=%d paste=%.1f/%.1fms fwait=%.1f/%.1fms "
+                    "pstore=%.1f presize=%.1f pblend=%.1f",
                     getattr(self.__container, "sessionid", "-"), fps,
                     self.produced_video, self.produced_audio, self.video_sent_seq,
                     self.__video._queue.qsize(), self.__audio._queue.qsize(),
@@ -679,6 +711,10 @@ class HumanPlayer:
                     getattr(self, "_v_gap_max", 0.0),
                     (getattr(self, "_enc_sum", 0.0) / max(1, getattr(self, "_enc_n", 1))),
                     getattr(self, "_enc_max", 0.0),
+                    getattr(self, "_video_producer_skips", 0),
+                    int(getattr(self.__container, "video_drop_produced", 0) or 0),
+                    _paste_avg, _paste_max, _fwait_avg, _fwait_max,
+                    _pstore, _presize, _pblend,
                 )
                 # 诊断计数清零（每 5s 一段）
                 self._v_gap_n = 0
@@ -697,12 +733,20 @@ class HumanPlayer:
                     for _f in ("_stat_qwait_n", "_stat_qwait_sum", "_stat_qwait_max",
                                "_stat_gap_n", "_stat_gap_sum", "_stat_gap_max"):
                         setattr(_t, _f, 0.0 if _f.endswith("sum") or _f.endswith("max") else 0)
+                # 贴回/等帧计时（挂在 avatar 容器上）
+                for _f in ("_paste_ms", "_paste_n", "_paste_max",
+                           "_frame_wait_ms", "_frame_wait_n", "_frame_wait_max",
+                           "_paste_store_ms", "_paste_resize_ms", "_paste_blend_ms"):
+                    setattr(self.__container, _f, 0 if _f.endswith("_n") else 0.0)
+                setattr(self.__container, "_paste_parts_n", 0)
             except Exception:
                 pass
         new_frame = VideoFrame.from_ndarray(frame, format="bgr24")
         with self._av_cond:
-            seq = self.av_seq
-            self.av_seq += 1
+            if seq is None:
+                seq = self.av_seq
+            seq = int(seq)
+            self.av_seq = max(self.av_seq, seq + 1)
             self._last_video_seq = seq
             # 只有 WebRTC 视频轨**最近真的在取帧**时，丢弃才需要记账（用来丢对应音频）。
             # WS-only 场景下这条 RTP 队列没人取、必然常满；ICE 失败后标志位也可能还挂着，
@@ -721,6 +765,8 @@ class HumanPlayer:
             except queue.Full:
                 try:
                     old = self.__video._queue.get_nowait()
+                    # 播放轨队列溢出：这一帧不会再发，媒体时间轴要跳过，否则嘴型内容落后
+                    self._video_producer_skips += 1
                     if webrtc_active and isinstance(old, tuple) and len(old) >= 3:
                         self._dropped_seqs.append(old[2])
                 except queue.Empty:
@@ -728,12 +774,44 @@ class HumanPlayer:
                 try:
                     self.__video._queue.put_nowait((new_frame, None, seq, time.monotonic()))
                 except queue.Full:
+                    self._video_producer_skips += 1
                     if webrtc_active:
                         self._dropped_seqs.append(seq)
+            self._first_video_queued.set()
+            if self._first_audio_queued.is_set():
+                self._play_started.set()
         # 额外复制一份给 WS 降级通道（同一对象引用，开销可忽略）
         # 注意：不能按 ws_active 门控 —— WS handler 可能持有的是上一个 HumanPlayer
         # 对象（WebRTC 重建时会换 player），门控会导致 WS 客户端收不到帧。
         self.__ws_video.put((new_frame, seq, time.monotonic()))
+
+    def note_video_dropped(self, n: int = 1):
+        """生产端丢弃了 n 帧预测画面：播放轨跳过对应媒体时间，WS 音频门控也放行。"""
+        try:
+            n = max(0, int(n))
+        except (TypeError, ValueError):
+            n = 1
+        if n:
+            self._video_producer_skips += n
+            self.ws_video_sent_seq += n
+
+    def is_speaking(self) -> bool:
+        try:
+            return bool(getattr(self.__container, 'speaking', False))
+        except Exception:
+            return False
+
+    def clear_speech_video_ready(self) -> None:
+        try:
+            self._speech_video_ready.clear()
+        except Exception:
+            pass
+
+    def mark_speech_video_ready(self) -> None:
+        try:
+            self._speech_video_ready.set()
+        except Exception:
+            pass
 
     def push_audio(self, frame, eventpoint=None, sample_rate=None):
         from av import AudioFrame
@@ -770,14 +848,10 @@ class HumanPlayer:
         # WS-only 场景直接不入这条队。
         if self._webrtc_video_active:
             try:
-                if getattr(self, 'pacing_mode', 'legacy') in ('bounded', 'sync25', 'runway'):
-                    # 有界队列 + 阻塞背压：宁可让生产端等，也不要在音频时间轴上留洞
-                    #（sync25 首句 TTS 会一次性灌入数秒音频，非阻塞写法会把**开头**丢掉）
-                    self.__audio._queue.put(
-                        (new_frame, eventpoint, seq, time.monotonic()), timeout=0.05)
-                else:
-                    self.__audio._queue.put_nowait(
-                        (new_frame, eventpoint, seq, time.monotonic()))
+                # 音频统一小队列 + 阻塞背压：生产端不能跑在播放头前面太远。
+                # 队列满时最多等 100ms；仍满则丢最旧帧（保新保连续），不整队清空。
+                self.__audio._queue.put(
+                    (new_frame, eventpoint, seq, time.monotonic()), timeout=0.100)
             except queue.Full:
                 self.audio_drop += 1
                 try:
@@ -789,6 +863,9 @@ class HumanPlayer:
                         (new_frame, eventpoint, seq, time.monotonic()))
                 except queue.Full:
                     pass
+            self._first_audio_queued.set()
+            if self._first_video_queued.is_set():
+                self._play_started.set()
         # 同样不能因为「视频已经发出去了」就丢音频：那是音频偏晚（安全方向），
         # 应该照常入队，由 WS 音频泵按 seq 做门控。
         self.__ws_audio.put((new_frame, seq))

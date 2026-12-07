@@ -29,6 +29,7 @@ from queue import Queue
 
 from avatars.audio_features.base_asr import BaseASR
 from avatars.wav2lip import audio
+from utils.logger import logger
 
 class MelASR(BaseASR):
 
@@ -72,19 +73,25 @@ class MelASR384(MelASR):
     """官方 `_wav2lip384/inference.py` 的 mel 预处理。
 
     与 256 版 `MelASR` 的差异（官方 384 权重按这个训练/推理）：
-    - mel 乘 `mel_scaling_factor`（官方硬编码 1.25，增大张口幅度）；
+    - mel 乘 `mel_scaling_factor`（官方硬编码 1.25，增大张口幅度；现场默认 1.0，可按形象调）；
     - mel chunk 以当前帧为中心取 T=5 窗口（官方 `(i-(T-1)//2)*80/fps`），
       比 256 的 l/r 上下文窗口提前 2 帧，避免 384 口型整体慢半拍。
     """
 
     def __init__(self, opt, parent=None):
         super().__init__(opt, parent)
+        # 优先级：能力中心 launch（app.py 挂到 opt）> env > 默认。
+        # 官方 1.25 会明显放大张口幅度；现场 4K 形象反馈“张得过大”，默认降到 1.0。
+        raw = getattr(opt, 'wav2lip384_mel_scale', None)
+        if raw is None or (isinstance(raw, (int, float)) and float(raw) <= 0):
+            raw = os.environ.get("ZL_WAV2LIP384_MEL_SCALE", "1.0")
         try:
-            self.mel_scaling_factor = float(
-                os.environ.get("ZL_WAV2LIP384_MEL_SCALE", "1.25") or 1.25
-            )
+            self.mel_scaling_factor = float(raw)
         except (TypeError, ValueError):
-            self.mel_scaling_factor = 1.25
+            self.mel_scaling_factor = 1.0
+        if self.mel_scaling_factor <= 0:
+            self.mel_scaling_factor = 1.0
+        logger.info("[wav2lip_384] mel_scaling_factor=%.3f", self.mel_scaling_factor)
 
     def run_step(self):
         for _ in range(self.batch_size * 2):

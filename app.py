@@ -432,6 +432,16 @@ def _needs_model_switch(avatar_id: str) -> bool:
             "[auto-switch] 显存/内存充足，keep 模式加载新模型: %s", model_name,
         )
         return False
+    if _MODEL_SWITCH_MODE == "keep":
+        # keep 是客户大内存机的优化，不是免死金牌：两套模型加载前若显存/内存不够，
+        # 仍然降级为进程级重启，避免把 SoVITS/ASR 挤到 OOM 或服务被杀。
+        if _gpu_low_for_model_load() or _host_low_for_model_load(model_name):
+            logger.warning(
+                "[keep] 内存/显存不足，降级为进程级重启: loaded=%s target=%s",
+                list(_model_runtimes.keys()), model_name,
+            )
+            return True
+        return False
     return False
 
 
@@ -580,6 +590,11 @@ def get_or_load_avatar(avatar_id: str):
                              elapsedMs=None, error=None, model=model_name)
         try:
             rt = ensure_model_runtime(model_name)
+            # 加载新形象前先按 LRU/内存护栏释放旧形象帧，避免“切形象时两套 4K 帧同时驻留”顶到上限。
+            try:
+                _evict_avatars(keep=avatar_id)
+            except Exception:
+                logger.exception("加载前形象缓存淘汰失败")
             avatar = rt["load_avatar"](avatar_id)
             global_avatars[avatar_id] = avatar
             _avatar_last_used[avatar_id] = time.time()
@@ -621,6 +636,23 @@ def _cgroup_mem_limit_mb() -> float:
     return 0.0
 
 
+def _cgroup_mem_current_mb() -> float:
+    """读取容器当前已用内存（cgroup v1/v2），读不到返回 0。"""
+    for path in ("/sys/fs/cgroup/memory/memory.usage_in_bytes",
+                 "/sys/fs/cgroup/memory.current"):
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                raw = f.read().strip()
+            if not raw or raw == "max":
+                continue
+            value = int(raw)
+            if value > 0:
+                return value / 1048576.0
+        except Exception:
+            continue
+    return 0.0
+
+
 def _process_rss_mb() -> float:
     """当前进程 RSS（MB）。"""
     try:
@@ -655,12 +687,15 @@ def _evict_avatars(keep: str = "") -> None:
         except (TypeError, ValueError):
             high_pct = 0.8
         rss_mb = _process_rss_mb()
-        if rss_mb > limit_mb * high_pct and max_keep != 1:
+        used_mb = _cgroup_mem_current_mb() or rss_mb
+        if used_mb > limit_mb * high_pct and max_keep != 1:
             max_keep = 1
-            logger.warning(
-                "形象缓存内存护栏触发：RSS %.0fMB / 上限 %.0fMB（%.0f%%），只保留 1 套形象",
-                rss_mb, limit_mb, rss_mb * 100.0 / limit_mb,
-            )
+            # 只在确实还缓存着多套形象时提示一次，避免常驻高压下每轮都刷日志
+            if len(global_avatars) > 1:
+                logger.warning(
+                    "形象缓存内存护栏触发：容器 %.0fMB / 上限 %.0fMB（%.0f%%），本进程 RSS %.0fMB，只保留 1 套形象",
+                    used_mb, limit_mb, used_mb * 100.0 / limit_mb, rss_mb,
+                )
 
     # 1) 数量上限
     if max_keep > 0:
@@ -845,6 +880,45 @@ def build_avatar_session(sessionid:str, params:dict)->BaseAvatar:
 
     avatar_id = params.get('avatar') or opt.avatar_id
     opt_this.avatar_id = avatar_id
+
+    def _avatar_mel_scale():
+        """按形象覆盖 384 张口幅度：avatar.json 的 effective_params.wav2lip384_mel_scale。"""
+        try:
+            path = os.path.join('data', 'avatars', avatar_id, 'avatar.json')
+            with open(path, encoding='utf-8') as f:
+                meta = json.load(f)
+            ep = meta.get('effective_params') or {}
+            for value in (ep.get('wav2lip384_mel_scale'), meta.get('wav2lip384_mel_scale')):
+                if value is None:
+                    continue
+                try:
+                    scale = float(value)
+                except (TypeError, ValueError):
+                    continue
+                if scale > 0:
+                    return scale
+        except Exception:
+            pass
+        return 0.0
+
+    def _avatar_webrtc_scale():
+        """按形象覆盖 WebRTC 输出缩放（4K 客户端解码/带宽不够时用 0.67→1440p）。"""
+        try:
+            path = os.path.join('data', 'avatars', avatar_id, 'avatar.json')
+            with open(path, encoding='utf-8') as f:
+                meta = json.load(f)
+            ep = meta.get('effective_params') or {}
+            value = ep.get('webrtc_scale')
+            if value is None:
+                value = meta.get('webrtc_scale')
+            if value is not None:
+                scale = float(value)
+                if 0.2 <= scale <= 1.0:
+                    return scale
+        except Exception:
+            pass
+        return 1.0
+
     # 384 与 256 不同时驻留：WS 路径也走进程级切换（TALK_MODEL_SWITCH_MODE=restart）
     from server.model_switch import ModelSwitchRequired
     if _needs_model_switch(avatar_id):
@@ -888,6 +962,14 @@ def build_avatar_session(sessionid:str, params:dict)->BaseAvatar:
 
     # 按形象解析其真实模型，并用该模型的权重/loader 构建会话（支持单进程跨模型）
     model_name = resolve_avatar_model(avatar_id)
+    # 256 的 batch=16 会把音频/视频批次拉到 640ms：批边界视频队列被抽空、固定话术
+    # 整段音频先播 → “话术播完嘴才动”。256 统一压到 4 帧一批（384 本来就是 4）。
+    if model_name == 'wav2lip':
+        try:
+            _want_bs = int(getattr(opt_this, 'batch_size', 0) or 0)
+        except (TypeError, ValueError):
+            _want_bs = 0
+        opt_this.batch_size = max(1, min(_want_bs or 4, 4))
     rt = ensure_model_runtime(model_name)
     # 缓存优先，未缓存则冷加载（与 /warmup 共用同一去重逻辑）
     avatar_this = get_or_load_avatar(avatar_id)
@@ -977,8 +1059,8 @@ def build_avatar_session(sessionid:str, params:dict)->BaseAvatar:
     maxrate_factor = max(1.0, _override_float('webrtc_maxrate_factor', 1.2))
     bufsize_ms = max(50.0, _override_float('webrtc_bufsize_ms', 200.0))
 
-    # 4K / 1080p / 720p 码率严格分开：各用各自的 webrtc_*_bitrate；
-    # 共用 webrtc_bitrate/webrtc_min_bitrate 只作为旧配置兜底。
+    # 4K / 1080p / 720p 码率严格分开：显式分档键 > env > 旧 webrtc_bitrate（仅当高于该档下限）
+    # > 分档默认。旧配置常见 webrtc_bitrate=4000，不能再让它把 4K/1080p 钉死在 4Mbps。
     try:
         area = int(nw) * int(nh)
     except Exception:
@@ -990,25 +1072,55 @@ def build_avatar_session(sessionid:str, params:dict)->BaseAvatar:
         env_min_kbps = int(os.environ.get('ZL_WEBRTC_H264_MIN_BITRATE', '0') or 0) // 1000
     except (TypeError, ValueError):
         env_kbps = env_min_kbps = 0
+
+    def _tier_kbps(specific_key, default_kbps, floor_kbps):
+        value = _override_int(specific_key, 0)
+        if value:
+            return value
+        if env_kbps:
+            return env_kbps
+        if base_kbps > floor_kbps:
+            return base_kbps
+        return default_kbps
+
+    def _tier_min_kbps(specific_key, default_kbps, floor_kbps):
+        value = _override_int(specific_key, 0)
+        if value:
+            return value
+        if env_min_kbps:
+            return env_min_kbps
+        if base_min_kbps > floor_kbps:
+            return base_min_kbps
+        return default_kbps
+
     if area >= 5_000_000:
-        spec_kbps = _override_int('webrtc_4k_bitrate', 0) or base_kbps or env_kbps or 37000
-        spec_min_kbps = _override_int('webrtc_4k_min_bitrate', 0) or base_min_kbps or env_min_kbps or 18000
+        spec_kbps = _tier_kbps('webrtc_4k_bitrate', 37000, 12000)
+        spec_min_kbps = _tier_min_kbps('webrtc_4k_min_bitrate', 18000, 12000)
     elif short >= 1000:
-        spec_kbps = _override_int('webrtc_1080p_bitrate', 0) or base_kbps or env_kbps or 8000
-        spec_min_kbps = _override_int('webrtc_1080p_min_bitrate', 0) or base_min_kbps or env_min_kbps or 4000
+        spec_kbps = _tier_kbps('webrtc_1080p_bitrate', 8000, 4000)
+        spec_min_kbps = _tier_min_kbps('webrtc_1080p_min_bitrate', 4000, 4000)
     else:
-        spec_kbps = _override_int('webrtc_720p_bitrate', 0) or base_kbps or env_kbps or 2500
-        spec_min_kbps = _override_int('webrtc_720p_min_bitrate', 0) or base_min_kbps or env_min_kbps or 1200
+        spec_kbps = _tier_kbps('webrtc_720p_bitrate', 2500, 1200)
+        spec_min_kbps = _tier_min_kbps('webrtc_720p_min_bitrate', 1200, 1200)
     bitrate = max(500000, min(int(spec_kbps) * 1000, max_bitrate))
     min_bps = max(0, min(int(spec_min_kbps) * 1000, bitrate))
 
-    opt_this.webrtc_scale = 1.0
+    opt_this.webrtc_scale = _avatar_webrtc_scale()
     opt_this.video_fps = fps
     opt_this.video_bitrate = bitrate
     opt_this.webrtc_min_bitrate = min_bps
     opt_this.webrtc_bitrate_cap_factor = cap_factor
     opt_this.webrtc_maxrate_factor = maxrate_factor
     opt_this.webrtc_bufsize_ms = bufsize_ms
+    # 384 张口幅度：形象级 avatar.json > 能力中心 launch > env；0/缺省时 MelASR384 用 1.0。
+    _avatar_mel = _avatar_mel_scale()
+    if _avatar_mel > 0:
+        opt_this.wav2lip384_mel_scale = _avatar_mel
+        logger.info('[session] %s avatar mel scale override=%.3f', sessionid, _avatar_mel)
+    else:
+        _mel_scale = _override_float('wav2lip384_mel_scale', 0.0)
+        if _mel_scale > 0:
+            opt_this.wav2lip384_mel_scale = _mel_scale
     if native:
         logger.info('[session] %s 直出 video=%dx%d(short=%d) @%.2fMbps %dfps（不缩放/不降帧）',
                     sessionid, nw, nh, short, bitrate / 1e6, fps)

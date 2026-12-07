@@ -476,14 +476,16 @@ async def ws_video(request: web.Request) -> web.WebSocketResponse:
     fps = max(1, int(fps))
     frame_interval = 1.0 / fps
 
-    # WS 是独立编码器：按输出像素自动给码率（4K≈37M / 1080p≈9M / 720p≈4M）；
+    # WS 是独立编码器：按输出像素自动给码率（4K≈16M / 1440p≈8M / 1080p≈5M / 720p≈2.3M）；
+    # 0.18bpp 会把 1080p 顶到 9M+，WS 是弱网兜底通道，网络稍抖就整批丢帧，
+    # 现场表现为“待机卡顿/回退后画面一顿一顿”。0.10bpp 对说话头肩足够。
     # 客户端显式传 bitrate 时优先，运维显式设置 WS_VIDEO_BITRATE 时按面积换算。
     if req_bitrate > 0:
         bitrate = req_bitrate
     elif VIDEO_BITRATE > 0:
         bitrate = int(VIDEO_BITRATE * (out_w * out_h) / float(max(1, native_w * native_h)))
     else:
-        bitrate = int(round(out_w * out_h * fps * 0.18))
+        bitrate = int(round(out_w * out_h * fps * 0.10))
     bitrate = int(_clamp(bitrate, 1_500_000, 40_000_000))
     profile = req_profile or VIDEO_PROFILE
     if not req_profile and profile == "baseline":
@@ -495,6 +497,17 @@ async def ws_video(request: web.Request) -> web.WebSocketResponse:
 
     # 0 = 自动：约 0.5 秒视频的 socket 缓冲；超过就丢视频保音频。
     _tx_limit[0] = WS_SEND_MAX_BUFFER if WS_SEND_MAX_BUFFER > 0 else max(131072, int(bitrate / 8 * 0.5))
+    # x264 线程数：1080p 只给 2 线程实测只能编 14fps（目标 25fps），WS 槽持续丢帧，
+    # 客户端 decodeFps 掉到 1。按输出面积给线程；WS_VIDEO_X264_THREADS 可显式覆盖。
+    try:
+        _env_threads = int(os.environ.get("WS_VIDEO_X264_THREADS", "0") or 0)
+    except (TypeError, ValueError):
+        _env_threads = 0
+    if _env_threads > 0:
+        ws_threads = _env_threads
+    else:
+        _px = out_w * out_h
+        ws_threads = 8 if _px >= 3_000_000 else (6 if _px >= 1_500_000 else 2)
     logger.info(
         "ws_video: quality native=%dx%d -> out=%dx%d fps=%d bitrate=%d "
         "profile=%s preset=%s gop=%.2fs tx_limit=%d scale=%.3f",
@@ -558,6 +571,7 @@ async def ws_video(request: web.Request) -> web.WebSocketResponse:
                     gop_seconds=gop_seconds,
                     maxrate_factor=VIDEO_MAXRATE_FACTOR,
                     bufsize_factor=VIDEO_BUFSIZE_FACTOR,
+                    threads=ws_threads,
                 )
                 cand.on_exit = _on_h264_exit
                 cand.start(loop)
@@ -569,8 +583,8 @@ async def ws_video(request: web.Request) -> web.WebSocketResponse:
                 h264 = cand
                 h264_ready = True
                 logger.info(
-                    "ws_video: H.264 encoder ready %dx%d profile=%s preset=%s gop=%d",
-                    fw, fh, h264.profile, h264.preset, h264._gop,
+                    "ws_video: H.264 encoder ready %dx%d profile=%s preset=%s gop=%d threads=%d",
+                    fw, fh, h264.profile, h264.preset, h264._gop, h264.threads,
                 )
                 break
             except Exception as exc:

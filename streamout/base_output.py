@@ -36,6 +36,16 @@ class BaseOutput(ABC):
         """推送视频帧"""
         ...
 
+    def note_video_dropped(self, n: int = 1) -> None:
+        """生产端丢帧通知（默认无操作；WebRTC 输出用它推进媒体时间轴）"""
+        return None
+
+    def clear_speech_video_ready(self) -> None:
+        return None
+
+    def mark_speech_video_ready(self) -> None:
+        return None
+
     @abstractmethod
     def push_audio_frame(self, frame:NDArray[np.int16], eventpoint=None, sample_rate=None) -> None:
         """推送音频帧"""

@@ -28,6 +28,18 @@ class WebRTCOutput(BaseOutput):
         if self._player:
             self._player.push_video(frame)
 
+    def note_video_dropped(self, n: int = 1) -> None:
+        if self._player:
+            self._player.note_video_dropped(n)
+
+    def clear_speech_video_ready(self) -> None:
+        if self._player:
+            self._player.clear_speech_video_ready()
+
+    def mark_speech_video_ready(self) -> None:
+        if self._player:
+            self._player.mark_speech_video_ready()
+
     def push_audio_frame(self, frame, eventpoint=None, sample_rate=None) -> None:
         if self._player:
             self._player.push_audio(frame, eventpoint, sample_rate)

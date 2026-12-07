@@ -172,6 +172,11 @@ def load_avatar(avatar_id):
         coords_384 = os.path.join(avatar_path, "coords_384.pkl")
         if os.path.exists(coords_384):
             coords_path = coords_384
+        else:
+            logger.warning(
+                "[wav2lip_384] 缺少 coords_384.pkl，回退 coords.pkl；"
+                "tight face_imgs_384 会被拉伸到 padded 256 bbox，嘴型会变形"
+            )
     with open(coords_path, 'rb') as f:
         coord_list_cycle = pickle.load(f)
     input_img_list = glob.glob(os.path.join(full_imgs_path, '*.[jpJP][pnPN]*[gG]'))
@@ -277,21 +282,53 @@ class LipReal(BaseAvatar):
         return blender
 
     def paste_back_frame(self,pred_frame,idx:int):
+        _t0 = time.perf_counter()
         bbox = self.coord_list_cycle[idx]
-        combine_frame = self.frame_list_cycle[idx].copy()
+        # 4K 降档输出：源帧和 bbox 先缩放到目标分辨率，贴回/混合也在目标分辨率做；
+        # 不要贴完 4K 再整帧 resize（pblend 4K bbox 约 23ms，1440p 约 10ms）。
+        _vscale = float(getattr(getattr(self, 'opt', None), 'webrtc_scale', 1.0) or 1.0)
+        if 0.2 <= _vscale < 0.999:
+            _src = self.frame_list_cycle[idx]
+            _sh, _sw = _src.shape[:2]
+            _tw = max(2, int(_sw * _vscale) // 2 * 2)
+            _th = max(2, int(_sh * _vscale) // 2 * 2)
+            combine_frame = cv2.resize(_src, (_tw, _th), interpolation=cv2.INTER_LINEAR)
+            bbox = tuple(int(v * _vscale) for v in bbox)
+        else:
+            combine_frame = self.frame_list_cycle[idx].copy()
+        _t1 = time.perf_counter()
         y1, y2, x1, x2 = bbox
-        res_frame = cv2.resize(pred_frame.astype(np.uint8),(x2-x1,y2-y1),
-                               interpolation=cv2.INTER_LANCZOS4)
-
-        # 384 人脸：脸轮廓 + 脖子掩码混合，掩码外保留 4K 原帧
-        # （头发/背景/额头不贴模型输出；下巴随嘴型运动）
+        # 384 贴回走快速路径：mask 在 384 上算，这里用线性放大即可（省 4K bbox 的 LANCZOS 成本）
         face_size = self.face_list_cycle[0].shape[0] if len(self.face_list_cycle) else 0
+        interp = cv2.INTER_LINEAR if face_size >= 384 else cv2.INTER_LANCZOS4
+        res_frame = cv2.resize(pred_frame.astype(np.uint8),(x2-x1,y2-y1),
+                               interpolation=interp)
+        _t2 = time.perf_counter()
+
+        # 384 人脸：官方 FaceStabilizer 的快速混合；掩码外保留 4K 原帧
         blender = self._mask_blender_for(face_size)
         if blender is not None:
-            comp = blender.blend(res_frame, combine_frame[y1:y2, x1:x2])
+            try:
+                if face_size >= 384 and hasattr(blender, 'blend_384'):
+                    comp = blender.blend_384(pred_frame, res_frame, combine_frame[y1:y2, x1:x2])
+                else:
+                    comp = blender.blend(res_frame, combine_frame[y1:y2, x1:x2])
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(f"[wav2lip] mask blend fallback: {exc}")
+                comp = None
             if comp is not None:
                 combine_frame[y1:y2, x1:x2] = comp
+                _t3 = time.perf_counter()
+                self._paste_store_ms = getattr(self, '_paste_store_ms', 0.0) + (_t1 - _t0) * 1000.0
+                self._paste_resize_ms = getattr(self, '_paste_resize_ms', 0.0) + (_t2 - _t1) * 1000.0
+                self._paste_blend_ms = getattr(self, '_paste_blend_ms', 0.0) + (_t3 - _t2) * 1000.0
+                self._paste_parts_n = getattr(self, '_paste_parts_n', 0) + 1
                 return combine_frame
 
         combine_frame[y1:y2, x1:x2] = res_frame
+        _t3 = time.perf_counter()
+        self._paste_store_ms = getattr(self, '_paste_store_ms', 0.0) + (_t1 - _t0) * 1000.0
+        self._paste_resize_ms = getattr(self, '_paste_resize_ms', 0.0) + (_t2 - _t1) * 1000.0
+        self._paste_blend_ms = getattr(self, '_paste_blend_ms', 0.0) + (_t3 - _t2) * 1000.0
+        self._paste_parts_n = getattr(self, '_paste_parts_n', 0) + 1
         return combine_frame

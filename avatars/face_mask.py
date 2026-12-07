@@ -325,15 +325,131 @@ def _add_detail(pred, orig, pts):
 class MaskBlender:
     """每个 avatar 实例一个，保存逐帧掩码 EMA 状态；predictor 全局共享。"""
 
-    def __init__(self):
+    def __init__(self, mode=None):
         try:
             alpha = float(os.environ.get("ZL_WAV2LIP_MASK_ALPHA", "1.0"))
         except (TypeError, ValueError):
             alpha = 1.0
         self.alpha = min(1.0, max(0.0, alpha))
-        self.light = _mode() == "light"
-        self.official = _mode() in ("official", "official384", "face_stabilizer")
+        mode = (mode or _mode() or "auto").strip().lower()
+        self.mode = mode
+        self.light = mode == "light"
+        self.official = mode in ("official", "official384", "face_stabilizer")
         self._prev_mask = None
+        self._prev_mask_small = None
+        # 会话构造时预加载 dlib，避免第一句话第一帧 500~700ms 的加载尖峰
+        try:
+            _predictor()
+        except Exception:
+            pass
+
+    def blend_384(self, pred_small, pred_bbox, orig):
+        """官方 384 快速贴回：dlib/mask 在 384×384 上做，再 resize 到 bbox。
+
+        对齐 `_wav2lip384/inference.py::FaceStabilizer.blend_frames`：
+        - dlib 只跑 384 预测脸（不是 4K bbox），成本从 55~64ms 降到 ~15~25ms；
+        - 脸轮廓 mask + GaussianBlur，再放大到 bbox；
+        - 逐通道 mean/std 色差匹配后向量化混合。
+        脖子扩展在 384 上做（很便宜）；眼/鼻孔、唇色 ring、高频 detail 默认不做。
+        """
+        global _WARNED
+        try:
+            pred_small = np.asarray(pred_small, dtype=np.uint8)
+            if pred_small.ndim == 2:
+                pred_small = cv2.cvtColor(pred_small, cv2.COLOR_GRAY2BGR)
+            if pred_small.ndim != 3:
+                return None
+            h, w = pred_small.shape[:2]
+            if self.official:
+                # 4K 还原官方 FaceStabilizer：只取脸轮廓 0..17，不加脖子/眼鼻/底角窗口
+                mask, pts = _face_contour_mask(pred_small)
+                if mask is None:
+                    mask = _geometry_mask(h, w)
+            else:
+                predictor = _predictor()
+                if predictor is not None:
+                    import dlib
+
+                    gray = cv2.cvtColor(pred_small, cv2.COLOR_BGR2GRAY)
+                    with _LOCK:
+                        shape = predictor(gray, dlib.rectangle(0, 0, w - 1, h - 1))
+                    pts = np.array(
+                        [[shape.part(k).x, shape.part(k).y] for k in range(68)], np.float32
+                    )
+                    mask = np.zeros((h, w), np.uint8)
+                    cv2.fillPoly(mask, [pts[0:17].astype(np.int32)], 255)
+                    # 脖子：jaw 有像素的列从下巴往下填到底边（384 上几乎零成本）
+                    neck = np.maximum.accumulate(mask, axis=0)
+                    chin_y = int(pts[8][1])
+                    neck[: max(0, chin_y - 2)] = 0
+                    mask = np.maximum(mask, neck)
+                    fade = int(min(13, max(2, h - chin_y)))
+                    if fade > 1:
+                        ramp = np.ones((h, 1), np.float32)
+                        ramp[-fade:, 0] = np.linspace(1.0, 0.0, fade)
+                        mask = (mask.astype(np.float32) * ramp).astype(np.uint8)
+                    mask = cv2.GaussianBlur(mask, (31, 31), 15)
+                    # 保留原眼/眉/鼻（384 上成本很低），避免模型把眼睛换糊
+                    hole = np.zeros((h, w), np.uint8)
+                    for idxs in (
+                        range(36, 42), range(42, 48),
+                        range(17, 22), range(22, 27),
+                        range(27, 36),
+                    ):
+                        cv2.fillPoly(hole, [pts[list(idxs)].astype(np.int32)], 255)
+                    if hole.any():
+                        k = max(7, int(w * 0.05)) | 1
+                        hole = cv2.dilate(hole, np.ones((k, k), np.uint8))
+                        hole = cv2.GaussianBlur(hole, (31, 31), 0).astype(np.float32) / 255.0
+                        mask = (mask.astype(np.float32) * (1.0 - hole)).astype(np.uint8)
+                    # 底角窗口：脖子扩展会把 bbox 底部左右外角背景混进来
+                    xz = max(8, int(w * 0.20))
+                    win_fade = 30.0
+                    xs = np.arange(w, dtype=np.float32)[None, :]
+                    wx = np.minimum(
+                        np.clip((xs - xz) / win_fade, 0.0, 1.0),
+                        np.clip((w - xz - xs) / win_fade, 0.0, 1.0),
+                    )
+                    ys = np.arange(h, dtype=np.float32)[:, None]
+                    vy = np.clip((ys - (chin_y - 20)) / win_fade, 0.0, 1.0)
+                    win = 1.0 - (1.0 - wx) * vy
+                    mask = (mask.astype(np.float32) * win).astype(np.uint8)
+                else:
+                    mask = _geometry_mask(h, w)
+
+            if (
+                self.alpha < 1.0
+                and self._prev_mask_small is not None
+                and self._prev_mask_small.shape == mask.shape
+            ):
+                mask = (
+                    self.alpha * mask.astype(np.float32)
+                    + (1.0 - self.alpha) * self._prev_mask_small.astype(np.float32)
+                ).astype(np.uint8)
+            self._prev_mask_small = mask
+
+            mask = cv2.resize(
+                mask, (orig.shape[1], orig.shape[0]), interpolation=cv2.INTER_LINEAR
+            ).astype(np.float32) / 255.0
+
+            mean_o, std_o = cv2.meanStdDev(orig)
+            mean_p, std_p = cv2.meanStdDev(pred_bbox)
+            mean_o = mean_o.reshape(1, 1, 3).astype(np.float32)
+            std_o = std_o.reshape(1, 1, 3).astype(np.float32)
+            mean_p = mean_p.reshape(1, 1, 3).astype(np.float32)
+            std_p = std_p.reshape(1, 1, 3).astype(np.float32)
+            scale = np.where(std_p > 1.0, std_o / np.maximum(std_p, 1e-3), 1.0)
+            scale = np.clip(scale, 0.9, 1.15)
+            pred_n = np.clip(
+                (pred_bbox.astype(np.float32) - mean_p) * scale + mean_o, 0, 255
+            ).astype(np.uint8)
+            # C++ 混合，比 numpy 三通道 float 逐像素快；mask 是单通道 0..1
+            return cv2.blendLinear(pred_n, orig, mask, 1.0 - mask)
+        except Exception as exc:  # noqa: BLE001
+            if not _WARNED:
+                _WARNED = True
+                logger.warning("[face_mask] 384 快速混合失败，回退整块贴回: %s", exc)
+            return None
 
     def _build_mask(self, pred):
         if self.official:

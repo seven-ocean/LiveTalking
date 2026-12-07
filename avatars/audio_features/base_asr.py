@@ -93,10 +93,9 @@ class BaseASR:
 
     #return frame:audio pcm; type: 0-normal speak, 1-silence; eventpoint:custom event sync with audio
     def get_audio_frame(self)->AudioFrameData:        
-        # legacy：逐帧 20ms 限速（现状）；official / sync25：不逐帧限速，
-        # 交给 render 的水位背压（逐帧限速会把产出钉在实时甚至略慢 → 播放端持续欠载）
-        if getattr(self.parent, 'pacing_mode', 'legacy') not in ('official', 'sync25'):
-            self._pace_frame()
+        # 音频生产现在跑在独立线程：所有 pacing 模式都按 20ms/帧实时限速，
+        # 否则会瞬间灌满队列、播放端只能丢帧/吞字。
+        self._pace_frame()
         audiotype = self.parent.custom_audiotype if self.parent else 0
         try:
             # 仅当当前动作「配有固定音频」（如思考 think）时优先播放固定音频；
@@ -127,6 +126,17 @@ class BaseASR:
             self.output_queue.put(audio_frame)
         for _ in range(self.stride_left_size):
             self.output_queue.get()
+
+    def _push_audio_play(self, audio_frame):
+        """音频主时钟：音频线程每读出一帧就直接推播放轨，不等推理/贴回。"""
+        parent = self.parent
+        if parent is None:
+            return
+        try:
+            parent._push_audio_frames((audio_frame,))
+        except Exception:
+            # 播放轨还没挂好/正在关闭：丢这一帧也不能影响音频线程继续生产
+            pass
 
     def run_step(self):
         pass

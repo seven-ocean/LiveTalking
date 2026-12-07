@@ -10,6 +10,7 @@
 """
 
 import os
+import json
 
 import torch
 
@@ -83,6 +84,27 @@ class LipReal384(_LipReal):
         self.asr.batch_size = want
         self.asr.warm_up()
         logger.info("[wav2lip_384] batch_size=%d", want)
+        # 提前加载 dlib/混合器，避免第一句话第一帧 500~700ms 的模型加载尖峰。
+        # 形象级 mask 模式：avatar.json effective_params.wav2lip_mask
+        #   official（脸轮廓，不加脖子/眼鼻/底边窗口）在 4K 会面部变形，已弃用；
+        #   1080p 与 4K 当前都用 fast（带脖子/眼鼻/底角窗口）。
+        try:
+            from avatars.face_mask import MaskBlender, enabled_for
+
+            _mask_mode = None
+            try:
+                with open(os.path.join('data', 'avatars', opt.avatar_id, 'avatar.json'),
+                          encoding='utf-8') as f:
+                    _meta = json.load(f)
+                _mask_mode = (_meta.get('effective_params') or {}).get('wav2lip_mask')
+            except Exception:
+                _mask_mode = None
+            if enabled_for(384):
+                self._mask_blender = MaskBlender(mode=_mask_mode)
+                logger.info("[wav2lip_384] face mask blender 预热完成 mode=%s",
+                            _mask_mode or "auto")
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("[wav2lip_384] face mask 预热失败: %s", exc)
 
     def _batch_selftest(self, bs):
         """启动时验证目标 batch 是否能跑；失败回退 1，避免 render 线程反复崩。"""

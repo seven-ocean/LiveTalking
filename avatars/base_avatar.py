@@ -101,7 +101,7 @@ class BaseAvatar:
         # official=官方 LiveTalking"跑在前面+队列背压"；bounded=双队列有界背压；
         # sync25=视频与推理同频 25fps、按音频水位背压。
         self.pacing_mode = str(getattr(opt, 'pacing', '') or 'legacy').strip().lower()
-        if self.pacing_mode not in ('legacy', 'official', 'bounded', 'sync25'):
+        if self.pacing_mode not in ('legacy', 'official', 'bounded', 'sync25', 'runway'):
             self.pacing_mode = 'legacy'
         # 播放采样率统一 48k：WebRTC/Opus 与多数声卡的原生时钟都是 48k，
         # 这样播放链路两端都不需要重采样；口型/ASR 仍是 16k（只转一次，不在播放路径）。
@@ -507,7 +507,67 @@ class BaseAvatar:
         if hasattr(self, 'frame_list_cycle'):
             return len(self.frame_list_cycle)
         return 1
-        
+
+    def _push_audio_frames(self, audio_frames):
+        """把一批播放音频立即推给播放轨（音频主时钟，不等贴回）。"""
+        for audio_frame in audio_frames:
+            # 口型/ASR 用 16k 的 data；播放用 data_play（TTS 原生/44.1k）
+            play = getattr(audio_frame, 'data_play', None)
+            if play is None:
+                play = audio_frame.data
+                if self.playback_rate != self.sample_rate and play.shape[0] > 0:
+                    # 逐帧做无状态重采样会在每个 20ms 边界留下一次瞬态（电流音）。
+                    # 这里改成每个会话一个有状态重采样器，跨帧连续。
+                    if self._play_rs is None:
+                        self._play_rs = soxr.ResampleStream(
+                            self.sample_rate, self.playback_rate, 1, dtype='float32')
+                    play = self._play_rs.resample_chunk(
+                        np.asarray(play, dtype='float32'), last=False)
+                    if play.shape[0] != self.play_chunk:
+                        if play.shape[0] < self.play_chunk:
+                            play = np.pad(play, (0, self.play_chunk - play.shape[0]))
+                        else:
+                            play = play[:self.play_chunk]
+            play = np.clip(play, -1.0, 1.0)
+            frame = (play * 32767).astype(np.int16)
+            self.output.push_audio_frame(frame, audio_frame.userdata,
+                                         sample_rate=self.playback_rate)
+            self.record_audio_data(frame)
+
+    def _put_res_frame(self, item):
+        """视频预测队列满时丢最旧帧，绝不反压音频生产。"""
+        try:
+            self.res_frame_queue.put_nowait(item)
+        except queue.Full:
+            try:
+                self.res_frame_queue.get_nowait()
+            except queue.Empty:
+                pass
+            self.video_drop_produced = getattr(self, 'video_drop_produced', 0) + 1
+            try:
+                self.output.note_video_dropped()
+            except Exception:
+                pass
+            try:
+                self.res_frame_queue.put_nowait(item)
+            except queue.Full:
+                self.video_drop_produced += 1
+                try:
+                    self.output.note_video_dropped()
+                except Exception:
+                    pass
+
+    def audio_producer(self, quit_event):
+        """独立音频生产：按 20ms/帧实时产出，不受贴回/推理速度影响。"""
+        logger.info('[audio] producer start session=%s', getattr(self, 'sessionid', '?'))
+        while not quit_event.is_set():
+            try:
+                self.asr.run_step()
+            except Exception:
+                logger.exception('[audio] asr.run_step failed')
+                time.sleep(0.05)
+        logger.info('[audio] producer stop session=%s', getattr(self, 'sessionid', '?'))
+
     def inference(self, quit_event):
         length = self.get_avatar_length()
         index = 0
@@ -529,7 +589,10 @@ class BaseAvatar:
                 
             is_all_silence = True
             audio_frames: list[AudioFrameData] = []
-            for _ in range(self.batch_size * 2):
+            _need = self.batch_size * 2
+            # 阻塞取满一批：feat_queue 与 output_queue 必须按批对齐，半批会让后续口型错位。
+            # 退出时先停 inference、后停音频生产，保证这里能拿到帧并走完循环检查 quit_event。
+            for _ in range(_need):
                 audioframe:AudioFrameData = self.asr.output_queue.get()
                 if audioframe.type == 0:
                     is_all_silence = False               
@@ -579,12 +642,22 @@ class BaseAvatar:
 
              # 检测状态变化
             current_speaking = not is_all_silence
+            if current_speaking and not last_speaking:
+                # 新一句话/固定话术开始：先清门，等第一帧说话视频真的推到播放轨
+                # 再由音频轨放行，避免 4K 首帧贴回慢时“话术播完嘴才动”。
+                try:
+                    self.output.clear_speech_video_ready()
+                except Exception:
+                    pass
 
             if is_all_silence: #全为静音数据，只需要取fullimg，不需要推理
+                audiotype = audio_frames[0].type if audio_frames else 1
                 for i in range(self.batch_size):
                     idx = mirror_index(length, index)
-                    self.res_frame_queue.put((None, audio_frames[i*2:i*2+2], idx))
+                    self._put_res_frame((None, False, idx, audiotype))
                     index = index + 1
+                # 视频批次先入队，再释放这一批音频：避免音频先播、视频后到
+                self._push_audio_frames(audio_frames)
             else:
                 if current_speaking and not last_speaking and self.custom_index.get(1) is not None: #从静音到说话切换,并且有自定义静态视频
                     index = 0
@@ -605,9 +678,9 @@ class BaseAvatar:
                         pass
                     for i in range(self.batch_size):
                         sidx = mirror_index(length, index)
-                        self.res_frame_queue.put(
-                            (None, audio_frames[i*2:i*2+2], sidx))
+                        self._put_res_frame((None, False, sidx, 0))
                         index = index + 1
+                    self._push_audio_frames(audio_frames)
                     continue
 
                 counttime += (time.perf_counter() - t)
@@ -617,8 +690,10 @@ class BaseAvatar:
                     count = 0
                     counttime = 0
                 for i, res_frame in enumerate(pred):
-                    self.res_frame_queue.put((res_frame, audio_frames[i*2:i*2+2], mirror_index(length, index)))
+                    self._put_res_frame((res_frame, True, mirror_index(length, index), 0))
                     index = index + 1
+                # 视频批次先入队，再释放这一批音频：固定话术不会“话术播完嘴才动”
+                self._push_audio_frames(audio_frames)
                     
             if current_speaking != last_speaking:
                 logger.info(f"inference 状态切换：{'说话' if last_speaking else '静音'} → {'说话' if current_speaking else '静音'}")
@@ -636,94 +711,103 @@ class BaseAvatar:
             _last_speaking_frame = None  # 说话帧缓存
 
         self.output.start()
-        
-        while not quit_event.is_set():
+
+        _vscale = float(getattr(getattr(self, 'opt', None), 'webrtc_scale', 1.0) or 1.0)
+        _native_frame_w = 0
+        if 0.2 <= _vscale < 0.999:
             try:
-                audio_frames: list[AudioFrameData]
-                res_frame,audio_frames,idx = self.res_frame_queue.get(block=True, timeout=1)
+                _native_frame_w = int(self.frame_list_cycle[0].shape[1])
+            except Exception:
+                _native_frame_w = 0
+
+        while not quit_event.is_set():
+            _t_wait0 = time.perf_counter()
+            try:
+                res_frame, current_speaking, idx, audiotype = self.res_frame_queue.get(
+                    block=True, timeout=1)
             except queue.Empty:
                 continue
-            
-            # 检测状态变化
-            current_speaking = not (audio_frames[0].type!=0 and audio_frames[1].type!=0)
+            _wait_ms = (time.perf_counter() - _t_wait0) * 1000.0
+            self._frame_wait_ms = getattr(self, '_frame_wait_ms', 0.0) + _wait_ms
+            self._frame_wait_n = getattr(self, '_frame_wait_n', 0) + 1
+            if _wait_ms > getattr(self, '_frame_wait_max', 0.0):
+                self._frame_wait_max = _wait_ms
+
             if current_speaking != _last_speaking:
                 logger.info(f"[{self.sessionid}] 状态切换：{'说话' if _last_speaking else '静音'} → {'说话' if current_speaking else '静音'}")
                 _transition_start = time.time()
             _last_speaking = current_speaking
 
-            if audio_frames[0].type!=0 and audio_frames[1].type!=0: #全为静音数据，只需要取fullimg
-                self.speaking = False
-                audiotype = audio_frames[0].type
-                if self.custom_index.get(audiotype) is not None: #有自定义视频
-                    mirindex = mirror_index(len(self.custom_img_cycle[audiotype]),self.custom_index[audiotype])
-                    target_frame = self.custom_img_cycle[audiotype][mirindex]
-                    self.custom_index[audiotype] += 1
-                else:
-                    target_frame = self.frame_list_cycle[idx]
-                
-                if enable_transition:
-                    # 说话→静音过渡
-                    if time.time() - _transition_start < _transition_duration and _last_speaking_frame is not None:
-                        alpha = min(1.0, (time.time() - _transition_start) / _transition_duration)
-                        combine_frame = cv2.addWeighted(_last_speaking_frame, 1-alpha, target_frame, alpha, 0)
-                    else:
-                        combine_frame = target_frame
-                    # 缓存静音帧
-                    _last_silent_frame = combine_frame.copy()
-                else:
-                    combine_frame = target_frame
-            else:
+            if current_speaking and res_frame is not None:
                 self.speaking = True
+                _t_paste0 = time.perf_counter()
                 try:
-                    current_frame = self.paste_back_frame(res_frame,idx)
+                    current_frame = self.paste_back_frame(res_frame, idx)
                 except Exception as e:
                     logger.warning(f"paste_back_frame error: {e}")
-                    continue
-                if enable_transition:
-                    # 静音→说话过渡
+                    current_frame = None
+                _paste_ms = (time.perf_counter() - _t_paste0) * 1000.0
+                self._paste_ms = getattr(self, '_paste_ms', 0.0) + _paste_ms
+                self._paste_n = getattr(self, '_paste_n', 0) + 1
+                if _paste_ms > getattr(self, '_paste_max', 0.0):
+                    self._paste_max = _paste_ms
+                if current_frame is None:
+                    # 贴回失败退回静态帧，音频继续走，不让画面永久停住
+                    combine_frame = self.frame_list_cycle[idx]
+                elif enable_transition:
                     if time.time() - _transition_start < _transition_duration and _last_silent_frame is not None:
                         alpha = min(1.0, (time.time() - _transition_start) / _transition_duration)
                         combine_frame = cv2.addWeighted(_last_silent_frame, 1-alpha, current_frame, alpha, 0)
                     else:
                         combine_frame = current_frame
-                    # 缓存说话帧
                     _last_speaking_frame = combine_frame.copy()
                 else:
                     combine_frame = current_frame
+            else:
+                self.speaking = False
+                if self.custom_index.get(audiotype) is not None: #有自定义视频
+                    mirindex = mirror_index(len(self.custom_img_cycle[audiotype]), self.custom_index[audiotype])
+                    target_frame = self.custom_img_cycle[audiotype][mirindex]
+                    self.custom_index[audiotype] += 1
+                else:
+                    target_frame = self.frame_list_cycle[idx]
+                if enable_transition:
+                    if time.time() - _transition_start < _transition_duration and _last_speaking_frame is not None:
+                        alpha = min(1.0, (time.time() - _transition_start) / _transition_duration)
+                        combine_frame = cv2.addWeighted(_last_speaking_frame, 1-alpha, target_frame, alpha, 0)
+                    else:
+                        combine_frame = target_frame
+                    _last_silent_frame = combine_frame.copy()
+                else:
+                    combine_frame = target_frame
 
             if _FRAME_WATERMARK:
                 cv2.putText(combine_frame, "zl-talking", (10, 20), cv2.FONT_HERSHEY_SIMPLEX, 0.3, (128,128,128), 1)
             
-            # 使用统一输出接口推送视频帧
+            # 音频已由音频生产线程逐帧直推；这里只负责视频贴回与发送
+            # 按形象缩放输出（4K 客户端解码/带宽不够时 0.67→1440p）。
+            # 必须在入队前做：若放到发送轨 recv 里，每帧 reformat 会把发送间隔拖到 ~60ms。
+            if 0.2 <= _vscale < 0.999 and _native_frame_w > 0:
+                # 说话帧已在 paste_back_frame 里按目标分辨率贴回；这里只缩静态/待机帧
+                # 原始宽度必须在循环外取一次：FrameStore 是滑动解码缓存，每帧访问
+                # index 0 会反复翻转预取方向、清空 pending，导致每帧都等 JPEG 解码。
+                _target_w = int(_native_frame_w * _vscale)
+                if combine_frame.shape[1] > _target_w + 2:
+                    _h, _w = combine_frame.shape[:2]
+                    combine_frame = cv2.resize(
+                        combine_frame,
+                        (max(2, int(_w * _vscale) // 2 * 2),
+                         max(2, int(_h * _vscale) // 2 * 2)),
+                        interpolation=cv2.INTER_LINEAR,
+                    )
             self.output.push_video_frame(combine_frame)
+            if current_speaking:
+                # 第一帧说话视频已进播放轨：放行这句话的音频
+                try:
+                    self.output.mark_speech_video_ready()
+                except Exception:
+                    pass
             self.record_video_data(combine_frame)
-
-            for audio_frame in audio_frames:
-                # 口型/ASR 用 16k 的 data；播放用 data_play（TTS 原生/44.1k）
-                play = getattr(audio_frame, 'data_play', None)
-                if play is None:
-                    play = audio_frame.data
-                    if self.playback_rate != self.sample_rate and play.shape[0] > 0:
-                        # 逐帧做无状态重采样会在每个 20ms 边界留下一次瞬态（电流音）。
-                        # 这里改成每个会话一个有状态重采样器，跨帧连续。
-                        if self._play_rs is None:
-                            self._play_rs = soxr.ResampleStream(
-                                self.sample_rate, self.playback_rate, 1, dtype='float32')
-                        play = self._play_rs.resample_chunk(
-                            np.asarray(play, dtype='float32'), last=False)
-                        if play.shape[0] != self.play_chunk:
-                            if play.shape[0] < self.play_chunk:
-                                play = np.pad(play, (0, self.play_chunk - play.shape[0]))
-                            else:
-                                play = play[:self.play_chunk]
-                play = np.clip(play, -1.0, 1.0)
-                frame = (play * 32767).astype(np.int16)
-                self.output.push_audio_frame(frame, audio_frame.userdata,
-                                             sample_rate=self.playback_rate)
-                self.record_audio_data(frame)
-                
-            # if self.opt.transport == 'virtualcam' and hasattr(self.output, '_cam') and self.output._cam:
-            #     self.output._cam.sleep_until_next_frame()
 
         self.output.stop()
         logger.info('[render] process_frames stop session=%s thread=%s', getattr(self,'sessionid','?'), __import__('threading').current_thread().ident) 
@@ -736,6 +820,12 @@ class BaseAvatar:
         self.init_customindex()
         self.tts.render(quit_event)
 
+        # 音频生产独立线程：按 20ms/帧实时产出，不受贴回/推理速度影响。
+        # 这是“音频主时钟”的关键：贴回再慢，音频轨也不会断供。
+        audio_quit_event = Event()
+        audio_thread = Thread(target=self.audio_producer, args=(audio_quit_event,))
+        audio_thread.start()
+
         # 注意：infer_thread 是普通 Thread，应使用 threading.Event，而非 mp.Event
         infer_quit_event = Event()
         infer_thread = Thread(target=self.inference, args=(infer_quit_event,))
@@ -745,131 +835,21 @@ class BaseAvatar:
         process_thread = Thread(target=self.process_frames, args=(process_quit_event,))
         process_thread.start()
 
-        count=0
-        totaltime=0
-        _starttime=time.perf_counter()
-        _totalframe=0
-        # 一轮产出 batch_size 帧，对应 batch_size/fps 秒视频 → 这是产出的时间节拍
-        _round_interval = self.batch_size / float(self.asr.fps or 25)
-        _deadline = time.monotonic()
-        _pacing_official = (getattr(self, 'pacing_mode', 'legacy') == 'official')
-        _pacing_bounded = (getattr(self, 'pacing_mode', 'legacy') == 'bounded')
-        _pacing_sync25 = (getattr(self, 'pacing_mode', 'legacy') == 'sync25')
-        _pacing_runway = (getattr(self, 'pacing_mode', 'legacy') == 'runway')
+        # 音频/推理/贴回各自独立线程；这里只维持会话生命周期。
         while not quit_event.is_set():
-            t = time.perf_counter()
-            self.asr.run_step()
-            if quit_event.is_set():
-                break
-
-            if _pacing_runway:
-                # runway：允许跑在前面（不按 25fps 硬节拍自我限速），只在
-                # 视频队列攒到 40 帧 / 音频 100 帧时停等。这样推理慢一拍时
-                # 播放端仍有几秒盈余；真断供时由 frame_pace 重复上一帧兜底。
-                _player = getattr(self.output, "_player", None)
-                while not quit_event.is_set() and _player is not None:
-                    try:
-                        _d = _player.queue_depths()
-                    except Exception:
-                        break
-                    if int(_d.get("vq", 0) or 0) < 40 and int(_d.get("aq", 0) or 0) < 100:
-                        break
-                    time.sleep(0.01)
-                continue
-
-            if _pacing_sync25:
-                # sync25：视频轨与推理同频（25fps），音频水位维持在 0.24~0.5s：
-                #  • 水位见底（<12 帧 / WS<25）→ 立刻补产，缓冲只多不少，播放端永不欠载；
-                #  • 到顶（音频 25 帧 / WS 50 / 视频 16 帧）→ 停等，绝不丢帧
-                #    （丢帧 = 画面停一下 + 音频继续走 → 之后口型永久对不上）；
-                #  • 其余时间按 25fps 媒体节拍走。
-                # 视频队列参与背压是本轮的关键：发送端被 TURN/TCP 顶住时，
-                # 之前会把队列里的帧丢掉，现在改成让生产端等，音画时间轴保持一致。
-                _player = getattr(self.output, "_player", None)
-                _aq = 0
-                _wsq = 0
-                _vq = 0
-                if _player is not None:
-                    _t_wait = time.monotonic()
-                    while not quit_event.is_set():
-                        try:
-                            _d = _player.queue_depths()
-                        except Exception:
-                            break
-                        _aq = int(_d.get("aq", 0) or 0)
-                        _wsq = int(_d.get("wsq", 0) or 0)
-                        _vq = int(_d.get("vq", 0) or 0)
-                        # 视频队列等待最多 0.8s（音频缓冲 ≈0.6s）：发送端卡死时
-                        # 不能把音频一起饿死，超时就放行、让音频优先。
-                        _v_ok = _vq < 16 or (time.monotonic() - _t_wait) > 0.8
-                        if _aq < 25 and _wsq < 50 and _v_ok:
-                            break
-                        time.sleep(0.01)
-                if _player is None or _aq >= 12 or _wsq >= 25:
-                    _deadline += _round_interval
-                    _now = time.monotonic()
-                    if _deadline > _now:
-                        _left = _deadline - _now
-                        while not quit_event.is_set() and _left > 0:
-                            time.sleep(min(0.05, _left))
-                            _left = _deadline - time.monotonic()
-                    else:
-                        _deadline = _now
-                else:
-                    # 缓冲见底：本轮不睡，连续补产直到回到下限以上
-                    _deadline = time.monotonic()
-                continue
-
-            if _pacing_bounded:
-                # 有界队列 + 阻塞背压：维持在「音频 ~500ms、视频 ~400ms」的水位，
-                # 队列满了就让生产端等（绝不丢帧），发送端因此永远不会饿、也不会加速。
-                _player = getattr(self.output, "_player", None)
-                while not quit_event.is_set() and _player is not None:
-                    try:
-                        d = _player.queue_depths()
-                    except Exception:
-                        break
-                    if d.get("aq", 0) < 25 and d.get("vq", 0) < 10 and d.get("wsq", 0) < 50:
-                        break
-                    time.sleep(0.01)
-                continue
-
-            if _pacing_official:
-                # 官方 LiveTalking 模型：生产者尽量跑在前面，只按输出队列积压做背压。
-                # 队列里常驻 ≥5 帧（200ms）缓冲，RTP 发送端永远不会饿。
-                try:
-                    _bs = self.output.get_buffer_size()
-                except Exception:
-                    _bs = 0
-                if _bs >= 5:
-                    time.sleep(min(0.3, 0.04 * _bs * 0.8))
-                continue
-
-            # 产出节拍：一轮 = batch_size 帧 = batch_size/fps 秒的视频（25fps、batch16 → 640ms）。
-            # 必须按**时间**节流，而且**不能**按输出队列深度做背压：
-            #   • asr.run_step() 一次就消费 batch_size*2 个音频帧（= batch_size*40ms 音频），
-            #     所以一轮天然对应 640ms 的实时内容；
-            #   • process_frames 是**整批突发**写队列的（16 帧一次性入队），任何「队列深度 >= 5
-            #     就睡」的公式都会在正常突发时误睡 0.5s，把产出压到 13fps 以下 —— 音频内容
-            #     随之少于实时（40ms/帧），客户端就会周期性断音、画面一顿一顿。
-            # 音画对齐不靠这里，而是靠传输层的 seq 门控：音频必须等对应视频帧真的发出去，
-            # 视频慢时音频跟着等，绝不抢跑。
-            _deadline += _round_interval
-            _now = time.monotonic()
-            if _deadline > _now:
-                while not quit_event.is_set():
-                    _left = _deadline - time.monotonic()
-                    if _left <= 0:
-                        break
-                    time.sleep(min(0.05, _left))
-            else:
-                _deadline = _now  # 落后则重新对齐，避免越睡越慢
+            time.sleep(0.1)
         logger.info('[render] stop session=%s thread=%s', getattr(self,'sessionid','?'), __import__('threading').current_thread().ident)
 
+        # 先停推理：它可能阻塞在 output_queue.get()，此时音频线程还在产出，能立即放行。
         infer_quit_event.set()
         infer_thread.join(timeout=3.0)
         if infer_thread.is_alive():
             logger.warning("inference thread did not stop within 3s")
+
+        audio_quit_event.set()
+        audio_thread.join(timeout=3.0)
+        if audio_thread.is_alive():
+            logger.warning("audio producer thread did not stop within 3s")
 
         process_quit_event.set()
         process_thread.join(timeout=3.0)

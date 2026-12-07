@@ -26,10 +26,11 @@ import cv2
 from aiortc.codecs import h264 as _h264
 from aiortc.mediastreams import VIDEO_TIME_BASE
 
-from server.ws_h264 import _first_mb_in_slice, _mxenc_bin, _mxenc_env
+from server.ws_h264 import _first_mb_in_slice, _mxenc_bin, _mxenc_env, h264_level
 from utils.logger import logger
 
 _MX_THRESHOLD_PIXELS = 5_000_000
+
 _installed = False
 # aiortc 的 RTCRtpSender 在 RTP 任务结束时把 __encoder 置空但不调用 close()，
 # 之后 _close_pc_encoders 就找不到它了（reader 线程还持有 self，__del__ 也不会跑）。
@@ -98,7 +99,7 @@ class ZLMXEncH264Encoder(_h264.H264Encoder):
     def _start_mx(self, width: int, height: int, bitrate: int) -> None:
         self._stop_mx()
         bitrate = max(500_000, min(int(bitrate), 40_000_000))
-        level = "5.1" if width * height >= _MX_THRESHOLD_PIXELS else "4.2"
+        level = h264_level(width, height, 25)
         args = [
             _rtc_mxenc_bin(), "-hide_banner", "-loglevel", "warning",
             "-f", "rawvideo", "-pix_fmt", "yuv420p",
@@ -294,9 +295,12 @@ class ZLMXEncH264Encoder(_h264.H264Encoder):
 
             try:
                 nals, _key = self._mx_queue.get(timeout=0.5)
-                if (self._mx_need_config and frame.width == 2160 and frame.height == 3840
+                if (frame.width == 2160 and frame.height == 3840
+                        and (_key or self._mx_need_config)
                         and not any((n[0] & 0x1F) in (7, 8) for n in nals)):
-                    # 4K 的 vpue 原始流不带 SPS/PPS，首个 AU 补上（2160x3840 high 5.1）
+                    # 4K 的 vpue 原始流不带 SPS/PPS；每个 IDR 都补一次（2160x3840 high 5.1）。
+                    # 只在首帧补一次时，高码率首帧很大，客户端/中继错过就永远解不出；
+                    # 每个关键帧补发参数集，晚加入或丢包的客户端也能在 1s 内恢复。
                     nals = [
                         bytes.fromhex("67640033ac131aa021c0786902000003000200000300641e2c4d40"),
                         bytes.fromhex("68ee05f2c0"),
@@ -309,6 +313,19 @@ class ZLMXEncH264Encoder(_h264.H264Encoder):
                                    self._mx_dbg, frame.width, frame.height,
                                    self._mx_proc.poll() if self._mx_proc else None)
                 return [], timestamp
+
+            # 临时诊断：ZL_MXENC_DUMP=/tmp/x.h264 时把 mxenc 原始 NAL 落盘，
+            # 用 ffmpeg 直接解，区分“编码器坏流”和“RTP/aiortc 组装坏”。
+            _dump = os.environ.get("ZL_MXENC_DUMP")
+            if _dump and getattr(self, "_mx_dump_n", 0) < 250:
+                try:
+                    with open(_dump, "ab") as _f:
+                        for _n in nals:
+                            _f.write(b"\x00\x00\x00\x01")
+                            _f.write(_n)
+                    self._mx_dump_n = getattr(self, "_mx_dump_n", 0) + 1
+                except Exception:
+                    pass
 
             if self._mx_pts:
                 pts, time_base = self._mx_pts.popleft()
