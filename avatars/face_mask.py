@@ -33,13 +33,14 @@ def _mode():
     return (os.environ.get("ZL_WAV2LIP_MASK") or "auto").strip().lower()
 
 
-def enabled_for(face_size):
+def enabled_for(face_size, mode=None):
     """auto：只对 384 人脸启用；all/on：所有 wav2lip 形象；off：保持整块硬贴。
 
     light：只对 256/96 的 2D Wav2Lip 做“脸轮廓羽化 + 色差”轻量掩码，
     不加脖子/眼鼻孔/唇色 ring，用来消 720/1080 hard paste 的 bbox 硬接缝。
+    mode 可由 avatar.json effective_params.wav2lip_mask 覆盖；None 时读全局 env。
     """
-    mode = _mode()
+    mode = (mode or _mode() or "auto").strip().lower()
     if mode in ("0", "off", "false", "no"):
         return False
     if mode in ("1", "on", "all", "true", "yes"):

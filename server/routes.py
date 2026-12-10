@@ -139,7 +139,8 @@ async def record(request):
         if params['type'] == 'start_record':
             avatar_session.start_recording()
         elif params['type'] == 'end_record':
-            avatar_session.stop_recording()
+            # 停止录制会等待 4K 流水线把积压口型帧排空，放到线程里避免阻塞事件循环
+            await asyncio.get_event_loop().run_in_executor(None, avatar_session.stop_recording)
         return json_ok()
     except Exception as e:
         logger.exception('record exception:')

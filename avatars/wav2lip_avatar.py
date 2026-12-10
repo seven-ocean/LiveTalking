@@ -179,6 +179,13 @@ def load_avatar(avatar_id):
             )
     with open(coords_path, 'rb') as f:
         coord_list_cycle = pickle.load(f)
+    _meta = locals().get('_meta') or {}
+    _ep = _meta.get('effective_params') or {}
+    logger.info(
+        "[avatar] %s model=%s pads=%s coords_pad=%s face_dir=%s coords0=%s",
+        avatar_id, _meta.get('model'), _ep.get('pads'), _ep.get('coords_pad'),
+        os.path.basename(face_imgs_path), coord_list_cycle[0] if coord_list_cycle else None,
+    )
     input_img_list = glob.glob(os.path.join(full_imgs_path, '*.[jpJP][pnPN]*[gG]'))
     input_img_list = sorted(input_img_list, key=lambda x: int(os.path.splitext(os.path.basename(x))[0]))
     frame_list_cycle = open_frame_store(avatar_path, name=f"full:{avatar_id}")
@@ -270,16 +277,63 @@ class LipReal(BaseAvatar):
         pred = pred.cpu().numpy().transpose(0, 2, 3, 1) * 255.
         return pred
 
+    def _avatar_mask_mode(self):
+        """形象级 mask 模式：avatar.json effective_params.wav2lip_mask；缺省走全局。"""
+        if hasattr(self, "_avatar_mask_mode_cached"):
+            return self._avatar_mask_mode_cached
+        mode = None
+        try:
+            avatar_id = getattr(getattr(self, "opt", None), "avatar_id", "")
+            path = os.path.join("data", "avatars", avatar_id, "avatar.json")
+            with open(path, "r", encoding="utf-8") as f:
+                meta = json.load(f) or {}
+            mode = (meta.get("effective_params") or {}).get("wav2lip_mask")
+        except Exception:
+            mode = None
+        self._avatar_mask_mode_cached = mode
+        return mode
+
     def _mask_blender_for(self, face_size):
         from avatars.face_mask import MaskBlender, enabled_for
 
-        if not enabled_for(face_size):
+        mode = self._avatar_mask_mode()
+        if not enabled_for(face_size, mode=mode):
             return None
         blender = getattr(self, "_mask_blender", None)
         if blender is None:
-            blender = MaskBlender()
+            blender = MaskBlender(mode=mode)
             self._mask_blender = blender
+            logger.info(
+                "[wav2lip] face mask blender mode=%s face_size=%d avatar=%s",
+                mode or "auto", face_size, getattr(getattr(self, "opt", None), "avatar_id", "?"),
+            )
         return blender
+
+    def _dump_debug_frames(self, combine_frame, pred_frame, res_frame, idx):
+        """临时调试：ZL_WAV2LIP_DUMP_DIR 存在时落盘前 N 帧，验证嘴型/唇线。"""
+        dump_dir = os.environ.get("ZL_WAV2LIP_DUMP_DIR")
+        if not dump_dir:
+            return
+        try:
+            limit = int(os.environ.get("ZL_WAV2LIP_DUMP_N", "5") or 5)
+        except (TypeError, ValueError):
+            limit = 5
+        done = getattr(self, "_debug_dump_count", 0)
+        if done >= limit:
+            return
+        try:
+            os.makedirs(dump_dir, exist_ok=True)
+            cv2.imwrite(os.path.join(dump_dir, f"frame_{idx:06d}_combine.png"), combine_frame)
+            cv2.imwrite(os.path.join(dump_dir, f"frame_{idx:06d}_pred.png"), pred_frame)
+            cv2.imwrite(os.path.join(dump_dir, f"frame_{idx:06d}_res.png"), res_frame)
+            if len(self.face_list_cycle) > idx:
+                cv2.imwrite(os.path.join(dump_dir, f"frame_{idx:06d}_face.png"),
+                            self.face_list_cycle[idx])
+            self._debug_dump_count = done + 1
+            logger.info("[wav2lip] debug dump frame=%d count=%d dir=%s",
+                        idx, done + 1, dump_dir)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("[wav2lip] debug dump failed: %s", exc)
 
     def paste_back_frame(self,pred_frame,idx:int):
         _t0 = time.perf_counter()
@@ -323,6 +377,7 @@ class LipReal(BaseAvatar):
                 self._paste_resize_ms = getattr(self, '_paste_resize_ms', 0.0) + (_t2 - _t1) * 1000.0
                 self._paste_blend_ms = getattr(self, '_paste_blend_ms', 0.0) + (_t3 - _t2) * 1000.0
                 self._paste_parts_n = getattr(self, '_paste_parts_n', 0) + 1
+                self._dump_debug_frames(combine_frame, pred_frame, res_frame, idx)
                 return combine_frame
 
         combine_frame[y1:y2, x1:x2] = res_frame
@@ -331,4 +386,5 @@ class LipReal(BaseAvatar):
         self._paste_resize_ms = getattr(self, '_paste_resize_ms', 0.0) + (_t2 - _t1) * 1000.0
         self._paste_blend_ms = getattr(self, '_paste_blend_ms', 0.0) + (_t3 - _t2) * 1000.0
         self._paste_parts_n = getattr(self, '_paste_parts_n', 0) + 1
+        self._dump_debug_frames(combine_frame, pred_frame, res_frame, idx)
         return combine_frame

@@ -36,6 +36,10 @@ VIDEO_CLOCK_RATE = 90000
 # 只丢已经旧了的帧：正常推理批次的 pushed_at 是同一时刻，不会被误丢。
 # 视频允许落后音频的最大时长；超过就跳帧追赶。默认 120ms（原 300ms 稳态就能看出嘴慢）。
 WEBRTC_VIDEO_MAX_LAG = float(os.environ.get("ZL_WEBRTC_VIDEO_MAX_LAG_SECONDS", "0.12"))
+# 待机没有口型，允许更大的追赶阈值，避免 4K 批次抖动时每 100ms 丢一帧。
+WEBRTC_VIDEO_MAX_LAG_STANDBY = float(os.environ.get("ZL_WEBRTC_VIDEO_MAX_LAG_STANDBY_SECONDS", "0.20"))
+# 队列空时复用上一帧的最大间隔；4K 批次间隔可到 140ms，80ms 太紧会补不上。
+WEBRTC_FILL_MAX_GAP = float(os.environ.get("ZL_WEBRTC_FILL_MAX_GAP_SECONDS", "0.20"))
 WEBRTC_AUDIO_MAX_LAG = float(os.environ.get("ZL_WEBRTC_AUDIO_MAX_LAG_SECONDS", "0.30"))
 VIDEO_PTIME = 0.040 #1 / 25  # 30fps
 VIDEO_TIME_BASE = fractions.Fraction(1, VIDEO_CLOCK_RATE)
@@ -132,6 +136,8 @@ class PlayerStreamTrack(MediaStreamTrack):
             return skips
 
         threshold = WEBRTC_VIDEO_MAX_LAG
+        if not player.is_speaking():
+            threshold = max(threshold, WEBRTC_VIDEO_MAX_LAG_STANDBY)
         dropped = 0
         last_seq = -1
         last_lag = 0.0
@@ -271,7 +277,7 @@ class PlayerStreamTrack(MediaStreamTrack):
                         # 讲话中不再重复旧嘴型：队列空就等真实帧，否则视频内容被拉慢，
                         # 声音播完嘴巴还在动。待机时仍可补帧保流畅。
                         if (last is not None
-                                and (time.monotonic() - last_at) <= 0.08
+                                and (time.monotonic() - last_at) <= WEBRTC_FILL_MAX_GAP
                                 and not self._player.is_speaking()):
                             self._player.dup += 1
                             item = (last, None, -1)

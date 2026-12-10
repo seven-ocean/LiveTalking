@@ -1131,9 +1131,17 @@ def build_avatar_session(sessionid:str, params:dict)->BaseAvatar:
         min_bps / 1e6,
         bitrate * cap_factor * maxrate_factor / 1e6, bufsize_ms)
 
-    # 产出节流模式（URL 试参，只影响本会话；默认 legacy = 原有行为）
-    _pacing = str(params.get('pacing') or '').strip().lower()
-    opt_this.pacing = _pacing if _pacing in ('legacy', 'official', 'bounded', 'sync25', 'runway') else 'legacy'
+    # 产出节流模式（URL 试参，只影响本会话）
+    _pacing_raw = str(params.get('pacing') or '').strip().lower()
+    if _pacing_raw in ('legacy', 'official', 'bounded', 'sync25', 'runway'):
+        _pacing = _pacing_raw
+    elif int(nw or 0) >= 2160 or int(nh or 0) >= 3840:
+        # 4K 默认 runway：HTTP 信令/老客户端不传 pacing 时也要补齐节拍。
+        # 否则 4K 批次间 100ms+ 的空档会被 [sync] 当成迟到帧丢掉，待机一顿一顿。
+        _pacing = 'runway'
+    else:
+        _pacing = 'legacy'
+    opt_this.pacing = _pacing
     # 发送码率上限（仅 ?bwcap= 显式指定时生效；默认不夹取，走 env 码率）
     try:
         _bwcap = int(float(params.get('bwcap') or 0))

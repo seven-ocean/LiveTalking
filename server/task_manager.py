@@ -151,6 +151,7 @@ class TaskManager:
             stored_reply_seg = None
             stored_work_width = 0
             stored_work_height = 0
+            _meta = None
             meta_file_base = os.path.join(save_path, task.avatar_id, 'avatar.json')
             if os.path.exists(meta_file_base):
                 try:
@@ -169,7 +170,9 @@ class TaskManager:
             info = probe_video(source_video)
             effective = task.params.get('effective_params')
             if not effective:
-                effective = resolve_avatar_params(task.model_type, info, task.params, auto_params=True)
+                effective = resolve_avatar_params(
+                    task.model_type, info, task.params, auto_params=True, existing=_meta
+                )
                 task.params['effective_params'] = effective
                 task.params['source_info'] = info.to_dict()
             target_width = int(effective.get('work_width') or 0)

@@ -187,6 +187,12 @@
                                         </div>
                                     </div>
                                     <div class="row">
+                                        <div class="col-6 mb-2" data-param="wav2lip">
+                                            <label class="form-label small">384 张口幅度 <span class="hint-text">(mel，仅 384)</span></label>
+                                            <input type="number" step="0.05" min="0.5" max="2" class="form-control form-control-sm" id="melScaleInput" value="1.0" placeholder="1.0">
+                                        </div>
+                                    </div>
+                                    <div class="row">
                                         <div class="col-6 mb-2" data-param="musetalk">
                                             <label class="form-label small">Extra Margin (musetalk)</label>
                                             <input type="number" class="form-control form-control-sm" id="extraMarginInput" value="10">
@@ -568,7 +574,7 @@
 
     function setParamInputsDisabled() {
         const disabled = autoParamsInput.checked;
-        ['bboxShiftInput', 'padsInput', 'faceDetBatchInput', 'extraMarginInput', 'parsingModeInput'].forEach(id => {
+        ['bboxShiftInput', 'padsInput', 'faceDetBatchInput', 'extraMarginInput', 'melScaleInput', 'parsingModeInput'].forEach(id => {
             const el = document.getElementById(id);
             if (el) el.disabled = disabled;
         });
@@ -821,13 +827,16 @@
         formData.append('actions', JSON.stringify(collected.actions));
         formData.append('auto_params', autoParamsInput.checked ? 'true' : 'false');
         formData.append('work_resolution', workResolutionInput.value);
-        // 高级参数：自动模式下后端会忽略；img_size 由模型固定为 256
+        // 高级参数：自动模式下不提交，避免把已 tuned 的形象参数覆盖回 UI 默认值
         formData.append('img_size', model === 'wav2lip_384' ? '384' : (model === 'wav2lip_96' ? '96' : '256'));
-        formData.append('bbox_shift', document.getElementById('bboxShiftInput').value);
-        formData.append('pads', document.getElementById('padsInput').value);
-        formData.append('face_det_batch_size', document.getElementById('faceDetBatchInput').value);
-        formData.append('extra_margin', document.getElementById('extraMarginInput').value);
         formData.append('parsing_mode', document.getElementById('parsingModeInput').value);
+        if (!autoParamsInput.checked) {
+            formData.append('bbox_shift', document.getElementById('bboxShiftInput').value);
+            formData.append('pads', document.getElementById('padsInput').value);
+            formData.append('face_det_batch_size', document.getElementById('faceDetBatchInput').value);
+            formData.append('extra_margin', document.getElementById('extraMarginInput').value);
+            formData.append('wav2lip384_mel_scale', document.getElementById('melScaleInput').value);
+        }
 
         // 创建/编辑统一走异步任务：编辑模式携带 skip_base，后端仅当讲解片段/基座推理源变化时重建基座
         if (editingAvatarId) formData.append('skip_base', 'true');
@@ -978,6 +987,20 @@
             document.getElementById('avatarIdInput').disabled = true;
             document.getElementById('avatarNameInput').value = detail.name || detail.avatar_id;
             if (detail.model) document.getElementById('modelSelect').value = detail.model;
+            applyModelParams();
+
+            // 回填形象级 tuned 参数：自动参数模式下后端会保留它们，不提交也不会丢
+            const ep = detail.effective_params || {};
+            if (Array.isArray(ep.pads)) {
+                document.getElementById('padsInput').value = ep.pads.join(' ');
+            }
+            if (ep.wav2lip384_mel_scale != null) {
+                document.getElementById('melScaleInput').value = ep.wav2lip384_mel_scale;
+            }
+            if (typeof ep.auto_params === 'boolean') {
+                autoParamsInput.checked = ep.auto_params;
+            }
+            setParamInputsDisabled();
 
             // 回填已存在动作的标记状态（具体时间需重新上传视频后标记）
             fillSegments(detail.actions);

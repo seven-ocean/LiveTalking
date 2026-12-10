@@ -409,18 +409,41 @@ class BaseAvatar:
     def start_recording(self):
         if self.recording:
             return
-        command = ['ffmpeg',
-                    '-y', '-an',
-                    '-f', 'rawvideo',
-                    '-vcodec','rawvideo',
-                    '-pix_fmt', 'bgr24',
-                    '-s', "{}x{}".format(self.width, self.height),
-                    '-r', str(25),
-                    '-i', '-',
-                    '-pix_fmt', 'yuv420p', 
-                    '-vcodec', "h264",
-                    f'temp{self.opt.sessionid}.mp4']
-        self._record_video_pipe = subprocess.Popen(command, shell=False, stdin=subprocess.PIPE)
+        mx_env = None
+        try:
+            from server.ws_h264 import _mxenc_bin, _mxenc_env
+            mx_bin = _mxenc_bin()
+            if mx_bin:
+                mx_env = _mxenc_env()
+        except Exception:
+            mx_bin = None
+        self._record_video_yuv = bool(mx_bin)
+        if mx_bin:
+            command = [
+                mx_bin, '-hide_banner', '-loglevel', 'warning',
+                '-y', '-an',
+                '-f', 'rawvideo', '-pix_fmt', 'yuv420p',
+                '-s', "{}x{}".format(self.width, self.height),
+                '-r', '25', '-i', '-',
+                '-c:v', 'h264_mxenc', '-preset', '1', '-profile:v', 'high',
+                '-pix_fmt', 'yuv420p', '-g', '25', '-bf', '0',
+                '-rc', 'cbr', '-b:v', '20000000',
+                '-maxrate', '20000000', '-bufsize', '10000000',
+                '-f', 'mp4', f'temp{self.opt.sessionid}.mp4',
+            ]
+        else:
+            command = ['ffmpeg',
+                       '-y', '-an',
+                       '-f', 'rawvideo',
+                       '-vcodec', 'rawvideo',
+                       '-pix_fmt', 'bgr24',
+                       '-s', "{}x{}".format(self.width, self.height),
+                       '-r', str(25),
+                       '-i', '-',
+                       '-pix_fmt', 'yuv420p',
+                       '-vcodec', "h264",
+                       f'temp{self.opt.sessionid}.mp4']
+        self._record_video_pipe = subprocess.Popen(command, shell=False, stdin=subprocess.PIPE, env=mx_env)
 
         acommand = ['ffmpeg',
                     '-y', '-vn',
@@ -432,23 +455,101 @@ class BaseAvatar:
                     f'temp{self.opt.sessionid}.aac']
         self._record_audio_pipe = subprocess.Popen(acommand, shell=False, stdin=subprocess.PIPE)
 
+        self._record_start = time.time()
+        self._record_audio_started = False
+        # 录制写盘独立线程：4K 下转 I420 + 写 12MB 管道约 10ms，同步写在渲染线程里
+        # 会把贴回循环拖慢。这里渲染线程只入队，写线程按帧序落盘。
+        # 视频帧按 1/25s 递增，和音频内容帧一一对应（50 个 20ms 音频帧 = 25 视频帧）；
+        # 4K 推理/贴回跟不上时帧会积压在流水线里，停止录制时要先排空再关管道，
+        # 否则视频尾部会比音频短，表现为“越到后面嘴越对不上”。
+        self._record_audio_samples = 0
+        self._record_video_frames = 0
+        self._record_draining = False
+        self._record_writer_quit = Event()
+        self._record_video_q = Queue(maxsize=4)
+        self._record_writer = Thread(target=self._record_video_writer, daemon=True)
+        self._record_writer.start()
         self.recording = True
-    
+
+    def _record_expected_frames(self):
+        return int(getattr(self, '_record_audio_samples', 0) / 1920)
+
+    def _record_video_writer(self):
+        """按帧序写 25fps CFR 视频轨，每帧固定 1/25s。"""
+        while True:
+            try:
+                frame = self._record_video_q.get(timeout=0.1)
+            except queue.Empty:
+                if self._record_writer_quit.is_set():
+                    break
+                continue
+            try:
+                if getattr(self, '_record_video_yuv', False):
+                    data = cv2.cvtColor(frame, cv2.COLOR_BGR2YUV_I420).tobytes()
+                else:
+                    data = frame.tobytes()
+                self._record_video_pipe.stdin.write(data)
+            except (BrokenPipeError, ValueError, OSError):
+                break
+            self._record_video_frames += 1
+
     def record_video_data(self, image):
         if self.width == 0:
             self.height, self.width, _ = image.shape
-        if self.recording:
-            self._record_video_pipe.stdin.write(image.tobytes()) #tostring()
+        if not (self.recording or getattr(self, '_record_draining', False)):
+            return
+        q = getattr(self, '_record_video_q', None)
+        if q is None:
+            return
+        try:
+            q.put_nowait(image.copy())
+        except queue.Full:
+            # 写线程短暂落后时不阻塞渲染/音频线程，最多丢这一帧
+            pass
 
     def record_audio_data(self, frame):
-        if self.recording:
-            self._record_audio_pipe.stdin.write(frame.tobytes())
-		
+        if not self.recording:
+            return
+        if not getattr(self, '_record_audio_started', False):
+            self._record_audio_started = True
+            lead = max(0.0, time.time() - getattr(self, '_record_start', time.time()))
+            if lead > 0.001:
+                self._record_audio_pipe.stdin.write(
+                    np.zeros(int(48000 * lead), dtype=np.int16).tobytes())
+                self._record_audio_samples += int(48000 * lead)
+        self._record_audio_pipe.stdin.write(frame.tobytes())
+        self._record_audio_samples += len(frame)
+
     def stop_recording(self):
         if not self.recording:
             return
-        self.recording = False 
-        self._record_video_pipe.stdin.close()
+        self.recording = False
+        # 先排空流水线：贴回/推理还有积压口型帧时，继续录制直到视频帧数追上音频内容
+        try:
+            expected = self._record_expected_frames()
+            self._record_draining = True
+            deadline = time.time() + 30.0
+            while self._record_video_frames < expected and time.time() < deadline:
+                time.sleep(0.05)
+            if self._record_video_frames < expected:
+                logger.warning(
+                    "[record] drain timeout: video=%d expected=%d (audio %.2fs)",
+                    self._record_video_frames, expected, self._record_audio_samples / 48000.0)
+        except Exception:
+            logger.exception('record drain failed')
+        finally:
+            self._record_draining = False
+        try:
+            writer = getattr(self, '_record_writer', None)
+            if writer is not None:
+                self._record_writer_quit.set()
+                writer.join(timeout=8)
+        except Exception:
+            logger.exception('record video writer join failed')
+        try:
+            self._record_video_pipe.stdin.close()
+        except Exception:
+            pass
         self._record_video_pipe.wait()
         self._record_audio_pipe.stdin.close()
         self._record_audio_pipe.wait()

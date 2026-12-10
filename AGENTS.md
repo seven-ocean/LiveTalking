@@ -57,8 +57,9 @@ python3 tests/test_sdp_sanitize.py
   55~64ms/帧会丢帧冻结，只保留给 256/96 或 A/B。
   384 形象必须有 **`coords_384.pkl`（和 `face_imgs_384` 同一套裁剪）**；缺失时 `load_avatar`
   会回退 `coords.pkl`（256 坐标），导致人脸/贴回错位。2026-12-07 起 1080p 与 4K 都改成
-  **padded 裁剪**：`face_imgs_384` 与 `coords_384.pkl` 用同一套 padded 坐标重裁（1080p 保留下巴 18px、
-  4K 保留 36px）；tight 人脸 + padded 坐标混用会把人脸拉伸，现场表现为“面部变形”。
+  **padded 裁剪**：`face_imgs_384` 与 `coords_384.pkl` 用同一套 padded 坐标重裁；最终现场值
+  4K 保留下巴 **8px**、1080p **1px**（见下文「4K/1080p 人脸」）。tight 人脸 + padded 坐标
+  混用会把人脸拉伸，现场表现为“面部变形”。
   4K 旧 tight 备份在 `face_imgs_384.bak-tight-20261207-182246` / `coords_384.pkl.bak-tight-20261207-182246`，
   只能成对使用。`face_mask` 的 dlib 在 `LipReal384.__init__` 预热，避免第一句话第一帧 500~700ms 尖峰。
   **形象级 mask/mel（2026-12-07 现场调参）**：`avatar.json` 的
@@ -70,6 +71,14 @@ python3 tests/test_sdp_sanitize.py
   `face_imgs_384`/`coords_384`；不是 18/36px）。1.0 是现场试嘴幅度的值，若嘴太大再按端微调。
   2026-12-07 17:42 之前 1080p 用的是 **`wav2lip` 256**（备份 `avatar.json.bak-384-20261207-174245`），
   现场认为那一版嘴幅度合适；384 官方权重按 mel×1.25 训练，嘴幅度天生更大，只能靠 mel scale 往回收。
+  **形象级调参锁定（2026-12-08）**：`effective_params.tuned` 列出已人工确认的键
+  （`pads`/`extra_margin`/`wav2lip384_mel_scale`），`coords_pad` 记录 `coords.pkl` 烘焙时的
+  底部 pad（老形象 4K=36、1080p=18）。`resolve_avatar_params()` 在 `auto_params=true` 时
+  只对未 tuned 的键自动计算；`build_avatar_meta` 合并旧 `effective_params`，编辑动作/重建
+  不会丢掉现场值。按形象调参统一用：
+  `python scripts/set_avatar_params.py --avatar <id> --mark-tuned` /
+  `--mel-scale 1.0` / `--pads 0,8,0,0 --recrop-384`。
+  改 pads 必须加 `--recrop-384`（成对重裁 `face_imgs_384` + `coords_384.pkl`），只改 JSON 不生效。
   **4K 输出与码率（2026-12-07 现场定标）**：`effective_params.webrtc_scale=1.0` 保留原生
   2160×3840；码率 `webrtc_4k_bitrate=37000`/`webrtc_4k_min_bitrate=18000`。
   **编码器没有被替换**：WebRTC/WS 日志仍是 `h264_mxenc`（沐曦 VPU），`preset/threads`
@@ -83,7 +92,7 @@ python3 tests/test_sdp_sanitize.py
   `-bufsize` 已恢复 18:17 基线 `max(bitrate//2, 1MB)`（不再封顶 6MB）。桌面端若 37M 仍软解/卡，
   先看 `decoder=` 与 WebRTC/WS 模式；退回 12M/7M 只作为临时兜底。
   **4K/1080p 人脸（2026-12-07 22:19 现场定）**：4K 用 **8px** 下巴、1080p 用 **1px**
-  （都从 tight coords 向下扩，成对重裁；不是 18/36px）。4K 首帧 bbox `(746,1265,919,1339)`，
+  （都从 tight coords 向下扩，成对重裁；不是 18/36px）。4K 首帧 bbox `(746,1261,919,1339)`，
   尺寸 420×515；1080p `(374,626,459,669)`，尺寸 210×252。4K 37M/scale1.0 待机实测
   `fps=24.7`、`vbps≈36.6M`、`vgap=40ms`、`vdrop=0`；贴回 paste 以讲话 `[perf]` 为准。
   备份：`face_imgs_384.18px-*`/`coords_384.pkl.18px-*`，`face_imgs_384_12px`/`_6px`。
@@ -233,6 +242,12 @@ python3 tests/test_sdp_sanitize.py
 - WS 降级通道 `_FifoSlot.drop_older()` 仍按 `ZL_WS_VIDEO_MAX_LAG_SECONDS`（默认 0.20s）处理，
   日志 `[sync] ws video drop stale=N`；`[ws-stats]` 里 `feed_stale_dropped` 可查。
 - 不要改回“音频先推、视频后到”或“batch=16 大突发”：前者固定话术必现嘴慢，后者批边界必冻。
+- **离线录制按内容帧落盘**（2026-12-09）：`/record` 的 4K 视频走独立写线程（渲染线程只入队，
+  避免 cvtColor+写 12MB 管道拖慢贴回），视频帧按 1/25s 严格跟随已录音频（50 个 20ms 音频帧 =
+  25 视频帧）。`end_record` 必须先把流水线里积压的口型帧排空（`_record_draining`，最多 30s）
+  再关管道；4K 贴回落后时若立即关管道，视频尾部会比音频短（实测 746 帧/29.8s vs 音频 35.6s，
+  表现为越到后面嘴越对不上）。`end_record` 要在 executor 里执行，不能阻塞事件循环。
+  不要改回“停止即关管道”，也不要用墙钟补帧（会把尾部冻住）。
 
 ## WebRTC 码率护栏（2026-11-24）
 

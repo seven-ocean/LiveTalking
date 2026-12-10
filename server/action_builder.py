@@ -214,11 +214,20 @@ def build_avatar_meta(avatar_id, name, model, actions, save_path="./data/avatars
     """
     avatar_dir = os.path.join(save_path, avatar_id)
     os.makedirs(avatar_dir, exist_ok=True)
+    meta_file = os.path.join(avatar_dir, "avatar.json")
+    existing = {}
+    if os.path.exists(meta_file):
+        try:
+            with open(meta_file, "r", encoding="utf-8") as f:
+                existing = json.load(f) or {}
+        except Exception:
+            existing = {}
+
     meta = {
         "avatar_id": avatar_id,
         "name": name or avatar_id,
         "model": model or "",
-        "created_at": time.time(),
+        "created_at": existing.get("created_at") or time.time(),
         "actions": actions or {},
         "base_source": base_source,
     }
@@ -233,9 +242,16 @@ def build_avatar_meta(avatar_id, name, model, actions, save_path="./data/avatars
         for key in ("width", "height", "fps", "duration", "rotation"):
             if key in source_info:
                 meta[f"source_{key}"] = source_info[key]
+
+    # effective_params 采用合并而不是整体替换：pads/mel/mask/webrtc_scale 等
+    # 形象级现场调参值不能在编辑动作/重建时被新计算的自动参数吃掉。
+    merged_ep = dict(existing.get("effective_params") or {})
+    if "wav2lip384_mel_scale" in existing and "wav2lip384_mel_scale" not in merged_ep:
+        merged_ep["wav2lip384_mel_scale"] = existing["wav2lip384_mel_scale"]
     if effective_params:
-        meta["effective_params"] = effective_params
-    meta_file = os.path.join(avatar_dir, "avatar.json")
+        merged_ep.update(effective_params)
+    if merged_ep:
+        meta["effective_params"] = merged_ep
     with open(meta_file, "w", encoding="utf-8") as f:
         json.dump(meta, f, ensure_ascii=False, indent=4)
     logger.info(f"[action] 已写入形象元信息: {meta_file}")

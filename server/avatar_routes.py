@@ -115,6 +115,17 @@ async def create_avatar_task(request):
 
         save_path = data_path
 
+        # 编辑已有形象时把 avatar.json 带进参数解析：tuned 的 pads/extra_margin/mel
+        # 必须原样保留，不能在自动参数模式下被重新计算覆盖。
+        existing_meta = None
+        existing_meta_file = os.path.join(save_path, avatar_id, 'avatar.json')
+        if os.path.exists(existing_meta_file):
+            try:
+                with open(existing_meta_file, 'r', encoding='utf-8') as f:
+                    existing_meta = json.load(f)
+            except Exception as e:
+                logger.warning(f"[avatar] 读取已有 avatar.json 失败 {existing_meta_file}: {e}")
+
         if not os.path.isfile(video_path):
             return _fail(f"视频文件不存在: {video_path}")
 
@@ -128,7 +139,9 @@ async def create_avatar_task(request):
             return _fail(f"无法读取视频信息: {e}")
 
         auto_params = _as_bool(params.get('auto_params'), True)
-        effective = resolve_avatar_params(model_type, info, params, auto_params=auto_params)
+        effective = resolve_avatar_params(
+            model_type, info, params, auto_params=auto_params, existing=existing_meta
+        )
 
         actions_value = params.get('actions')
         actions_obj = actions_value
