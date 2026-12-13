@@ -278,8 +278,8 @@ async def ws_video(request: web.Request) -> web.WebSocketResponse:
         own_session = True
         player = None
 
-    if player is None:
-        # 复用会话但没有 WebRTC 播放器（例如纯 WS 访问）时补建一个
+    if player is None or getattr(player, "closed", False):
+        # 复用会话但没有 WebRTC 播放器（例如纯 WS 访问）或播放器已关闭时补建一个
         player = HumanPlayer(avatar_session)
 
     # 关键：真实环境里 ICE 常连不上 → WebRTC 发送端从不取帧 → 渲染线程不会被拉起。
@@ -968,6 +968,12 @@ async def ws_video(request: web.Request) -> web.WebSocketResponse:
             player.release_worker()
         except Exception:
             logger.debug("ws_video: release_worker failed", exc_info=True)
+        # 即使会话保留待复用，也要停掉 HumanPlayer/模型；否则 LipReal/模型会一直挂着
+        try:
+            if hasattr(player, "force_stop"):
+                player.force_stop()
+        except Exception:
+            logger.debug("ws_video: force_stop failed", exc_info=True)
 
         if own_session and not _KEEP_WS_SESSION:
             session_manager.stop_session(sessionid)

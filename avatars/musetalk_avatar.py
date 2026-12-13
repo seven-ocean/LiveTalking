@@ -264,12 +264,17 @@ def load_onnx_model(onnx_path, vae_onnx_path=None):
         vae.vae = vae.vae.half().to(device)
     
     # Initialize audio processor
-    audio_processor = Audio2Feature(
-        model_path="./models/musetalk/whisper",
-        use_onnx=True,
-        onnx_model_path="./models/onnx/musetalk/whisper_encoder.onnx",
-    )
-    
+    # 兼容现场旧版 audio2feature.py（不接受 use_onnx）：旧文件会让 worker 直接 TypeError 退出。
+    try:
+        audio_processor = Audio2Feature(
+            model_path="./models/musetalk/whisper",
+            use_onnx=True,
+            onnx_model_path="./models/onnx/musetalk/whisper_encoder.onnx",
+        )
+    except TypeError as exc:
+        logger.warning("Audio2Feature 不支持 use_onnx，回退 PyTorch Whisper: %s", exc)
+        audio_processor = Audio2Feature(model_path="./models/musetalk/whisper")
+
     return vae, unet, pe, timesteps, audio_processor
 
 def load_avatar(avatar_id):

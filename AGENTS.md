@@ -16,15 +16,38 @@
 - 先对比真实生产 `runtime/conf`，不按默认模板猜拓扑；`web-dist` 删旧再整体替换，`index.html` no-store。
 - 必须备份、可回滚、验证：构建/语法、单测、sha256、mock 安装根、`nginx -t`、端口/健康检查。
 - 分支纪律：当前 `zl-*` 分支是客户特供版，不轻易切换/新建/合并；改动前 `git branch --show-current`；不一致立即停止并询问用户。
-- 端口基线：51000/TCP（port_mux：web、`/prod-api`、`/zltalk-ws`、TURN/TCP）、51000/UDP（TURN/UDP）、51001/TCP（`/ws/desktop` 等）、32768–60999/UDP（WebRTC 直连媒体）；内部端口只本机。
-- 已知坑：51000 可能是 port_mux→51090；51001 可能缺 `/prod-api`；111=zl-ai 51011 不在；turn/udpmux 要显式重启；Electron 25 需全量 SDP sanitize；待机只在 live 异常时出现且保留唤醒词。
+- 端口基线：客户生产默认 nginx 51000 直连（无 mux）；51001/TCP 桌面网关；51002/51003 语音；51004/51014 zl-talking；51011 zl-ai；WebRTC 媒体 32768–60999/UDP。仅单端口受限现场才用 mux 51000→nginx 51090，必须现场确认。
+- 已知坑：客户生产 nginx 应在 51000；若现场是 mux 51000→51090，先确认它确实只放通单端口；51001 可能缺 `/prod-api`；111=zl-ai 51011 不在；turn/udpmux 只在单端口模式需要；Electron 25 需全量 SDP sanitize；待机只在 live 异常时出现且保留唤醒词。
+
+## 客户实装安全（强制，release 必读）
+
+> 本目录的改动最终会进入 `releases/` 并装到客户生产机。客户生产默认是 **nginx 直接监听 51000、WebRTC 直连**；本机测试环境的 `port_mux 51000 → nginx 51090` 只是可选/单端口拓扑，不能当成客户基线。
+
+- **先检测端口拓扑，再动手**：
+  - 客户直连模式：nginx `listen 51000`，不启动 mux；51001/TCP 桌面网关，51002/51003 语音，51004/51014 zl-talking，51011 zl-ai；WebRTC 媒体走 host/UDP，放通 32768–60999/UDP。
+  - 单端口模式：仅当现场明确只放通一个端口/需要 TURN/TCP 时启用；mux 占 51000，nginx 用 `WEB_INNER_PORT`（默认 51090），TURN 复用 51000/TCP、51000/UDP。
+  - 发布脚本先读现场 `runtime/conf/nginx.conf` 的 `listen` 和 `runtime/conf/aihuman.env`，按现场模式验证；不得因为包里带 51090 就改现场，不得默认 `start mux`。
+  - nginx listen 51000 且 mux 在跑，或 nginx listen 51090 但 mux 没跑，直接报错停止，不自动改现场拓扑。
+- **nginx 启动门禁**：`nginx -t -p <root> -c <root>/runtime/conf/nginx.conf` 必须通过；用 `nginx -T` 校验实际生效的 `listen`；确保 `<root>/logs/nginx` 存在；`error_log` 必须绝对路径；失败立即回滚并非零退出。
+- **配置只合并不覆盖**：不得整包覆盖客户 `runtime/conf/*`；只补缺失键，保留 `transport=webrtc`、REF/ICE、端口和现场调优；改前备份，`aihuman.env` 权限 600。
+- **环境隔离**：客户脚本只依赖 bash/coreutils/tar/gzip 和包内二进制；不假设 `/data/shuziren/zl/zl-*`、`/root`、`.toolchain`、Maven 路径存在；不继承开发机的 `CUDA_VISIBLE_DEVICES`、代理、`TMPDIR` 等变量；不在客户机执行构建、`pip install`、`apt`。
+- **发布门禁**：`sha256sum -c`、`nginx -t`、端口/HTTP/健康检查、日志 `Traceback/ImportError/ModuleNotFoundError` 扫描全部通过才允许成功；任一失败自动回滚并非零退出。
+- **回滚完整性**：安装前备份代码、web-dist、jar、conf、DB、形象；回滚脚本可单独执行；备份缺项明确报错，不得“恢复一半还返回 0”。
+- **媒体拓扑**：客户按 WebRTC 直连验证，host/UDP 优先，TURN 只作兜底；不得把本测试环境的 51000 转发链路写死进发布逻辑。
+
 
 ## 启动与端口
 
 - `tcp_proxy.py`：51004（对外代理，nginx `/zltalk-ws/` 指向这里）
 - `app.py --listenport`：51014（内部 backend，`TALK_PORT+10`）
 - 媒体：aiortc 随机 UDP 端口（默认 `32768–60999`）
-- 本地 TURN：3478（port_mux/udp_mux 在 51000 上分流）
+- 本地 TURN：3478（仅单端口模式由 port_mux/udp_mux 在 51000 上分流）
+
+## 客户实装约束
+
+- 客户生产默认 nginx 51000 直连，WebRTC 走 host/UDP；`port_mux/udp_mux` 只在单端口模式启用，不能作为客户默认启动项。
+- 发布包不得修改客户 venv/site-packages（随包 wheel 除外）；不改现场 `runtime/conf`，只补缺失键。
+- 交付前清 `__pycache__`，`py_compile`、SDP 单测、日志扫描纳入 verify。
 
 ## 验证
 
