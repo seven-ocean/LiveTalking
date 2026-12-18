@@ -243,6 +243,13 @@ python3 tests/test_sdp_sanitize.py
     绝不能有无条件 `evict_oldest()` 兜底——单卡 `max_session=1` 时会把正在出画面的用户踢掉，
     表现为画面冻结、zl-ai `/humanaudio` 报 `session not found`。
   - `/stop_session` 必须 `drop_session_pcs()`，否则 track 会重新拉起 render 循环。
+  - **发布/预览页（`preview=true` 会话）关闭或 WebRTC pc closed/failed 必须立即释放**：
+    `session_manager.remove_session()` 关闭会话自有 FrameStore（`BaseAvatar.close()`）并触发
+    `release_preview_resources()`，立即 `_drop_avatar`（仅无活跃会话使用）、`_release_idle_model_runtimes(force=True)`
+    释放未使用模型、`torch.cuda.empty_cache()`，后台 `gc.collect()+malloc_trim(0)` 归还主机内存；
+    `/stop_session` 带 `preview/avatar` 时无会话也要释放（覆盖仅 `/warmup` 预热后关闭的页面）。
+    公开 H5 页会话不带 `preview`，保持原空闲缓存策略（`ZL_AVATAR_IDLE_EVICT_SECONDS`/`ZL_MODEL_IDLE_RELEASE_SECONDS`）。
+    每会话 `custom_img_cycle` 的 FrameStore 必须在 `remove_session` 显式 `close()`，否则 worker 线程持有引用导致泄漏。
 
 ## 音画同步（2026-12-07：视频批次先就绪、音频后释放）
 
@@ -300,3 +307,14 @@ python3 tests/test_sdp_sanitize.py
 - `web/` 页面只允许引用 `web/vendor/` 下的本地静态资源（Bootstrap 5.3、Bootstrap Icons 1.10、
   jQuery 3.6/2.1.1、SockJS、Inter 字体）；禁止新增 CDN、Google Fonts、code.jquery.com 等在线地址。
   新增页面资源时先落到 `web/vendor/` 再引用。
+
+## zl-talking 单独回滚脚本（patch-2026.12.15-01）
+
+- `scripts/rollback_zl_talking_20261215_01.sh`：只回滚 12.15-01 改动的 5 个 zl-talking 文件
+  （`app.py`、`avatars/base_avatar.py`、`server/routes.py`、`server/rtc_manager.py`、
+  `server/session_manager.py`），保留 `web-dist`、`zl-admin.jar`、`runtime/conf`、数据库、形象和模型。
+- 用法：`bash scripts/rollback_zl_talking_20261215_01.sh --dry-run --root <安装根>`，
+  确认后 `--yes --root <安装根>`；备份默认取 `<root>/backup/patch-2026.12.15-01-*/`，可用 `--backup` 指定。
+- 修改前会把当前 5 个文件备份到 `<root>/backup/zl-talking-rollback-before-<时间>/`；
+  任一步失败自动恢复修改前文件并非零退出。只依赖 bash/coreutils/python3/ps 和安装根自带 `scripts/ops.sh`。
+- 不用于整包回滚；整包回滚仍用对应包的 `fix.sh --rollback`。

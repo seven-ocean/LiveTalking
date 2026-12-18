@@ -51,8 +51,15 @@ install_bitrate_guard()
 
 try:
     from server.rtc_mxenc import close_encoders_for_player, install_mxenc_encoder
-except ImportError:  # direct script execution
-    from rtc_mxenc import close_encoders_for_player, install_mxenc_encoder
+except ImportError:  # direct script execution / 旧安装树无 mxenc 模块
+    try:
+        from rtc_mxenc import close_encoders_for_player, install_mxenc_encoder
+    except ImportError:
+        def close_encoders_for_player(player):
+            return None
+
+        def install_mxenc_encoder():
+            return None
 install_mxenc_encoder()
 
 from utils.logger import logger, get_webrtc_logger
@@ -490,7 +497,15 @@ class RTCManager:
         # 页面关闭/切走时的显式释放：复用 /offer 通道，不要求 SDP，不改 Java relay。
         if params.get("release"):
             sid = (params.get("sessionid") or "").strip()
+            raw_preview = params.get("preview")
+            preview = raw_preview is True or str(raw_preview or "").strip().lower() in (
+                "1", "true", "yes", "on",
+            )
+            avatar_id = str(params.get("avatar") or "").strip()
             if sid:
+                existing = session_manager.get_session(sid)
+                if existing is not None and not avatar_id:
+                    avatar_id = str(getattr(getattr(existing, "opt", None), "avatar_id", "") or "")
                 session_manager.stop_session(sid)
                 session_manager.remove_session(sid)
                 self.session_tab.pop(sid, None)
@@ -498,6 +513,8 @@ class RTCManager:
                 # 再拉起来（表现为“删掉的会话还在产帧、越切越卡”），必须一并关掉。
                 await self.drop_session_pcs(sid)
                 logger.info("[capacity] 显式释放会话 sessionid=%s", sid)
+            if preview:
+                session_manager.release_preview_resources(avatar_id)
             return web.Response(
                 content_type="application/json",
                 text=json.dumps({"code": 0, "released": sid}),
@@ -551,6 +568,10 @@ class RTCManager:
             _wpc = str(params.get('frame_pace') or '').strip().lower() in ('fill', '1', 'true', 'on')
             if _wpc != bool(getattr(sess_opt, 'frame_pace', False)):
                 return False
+            # 预览/发布页会话与正式会话不复用：两者关闭后的缓存释放策略不同
+            _want_preview = str(params.get('preview') or '').strip().lower() in ('1', 'true', 'yes', 'on')
+            if _want_preview != bool(getattr(sess_opt, 'preview', False)):
+                return False
             return True
 
         # 只有 URL 显式带 pacing（试参）时才严格比对会话参数；默认路径保持原有行为。
@@ -599,6 +620,9 @@ class RTCManager:
                     continue
                 sess_opt = getattr(sess, 'opt', None)
                 if getattr(sess_opt, 'avatar_id', None) != want_avatar:
+                    continue
+                _want_preview = str(params.get('preview') or '').strip().lower() in ('1', 'true', 'yes', 'on')
+                if _want_preview != bool(getattr(sess_opt, 'preview', False)):
                     continue
                 # 节流模式变化也要重建会话（否则改 URL 后复用旧会话，新参数不生效）
                 _want_pacing = str(params.get('pacing') or '').strip().lower()
@@ -722,14 +746,30 @@ class RTCManager:
                     extra={"sessionid": sessionid},
                 )
             else:
-                # 不在这里销毁会话：WS 模式/页面重连会在几秒内复用同一会话，
-                # 立即销毁会导致每次 pc 失败都重新加载形象（实测约 11s）。
-                # 统一交给 app.py 的空闲回收任务（无租约、无活 pc、空闲超 5 分钟）。
-                session_manager.mark_pending_destroy(sessionid)
-                webrtc_log.info(
-                    "pc closed, session kept for reuse (reaper will clean when idle)",
-                    extra={"sessionid": sessionid},
-                )
+                sess = session_manager.get_session(sessionid)
+                sess_opt = getattr(sess, 'opt', None)
+                if bool(getattr(sess_opt, 'preview', False)) and not self.session_has_live_pc(sessionid):
+                    # 预览/发布页只是测试页：WebRTC 断开立即销毁会话并释放形象/模型/显存
+                    try:
+                        session_manager.stop_session(sessionid)
+                        session_manager.remove_session(sessionid)
+                        self.session_tab.pop(sessionid, None)
+                        await self.drop_session_pcs(sessionid)
+                        logger.info(
+                            "[preview] pc closed, session released immediately sessionid=%s",
+                            sessionid,
+                        )
+                    except Exception:
+                        logger.exception("preview pc cleanup release failed sessionid=%s", sessionid)
+                else:
+                    # 不在这里销毁会话：WS 模式/页面重连会在几秒内复用同一会话，
+                    # 立即销毁会导致每次 pc 失败都重新加载形象（实测约 11s）。
+                    # 统一交给 app.py 的空闲回收任务（无租约、无活 pc、空闲超 5 分钟）。
+                    session_manager.mark_pending_destroy(sessionid)
+                    webrtc_log.info(
+                        "pc closed, session kept for reuse (reaper will clean when idle)",
+                        extra={"sessionid": sessionid},
+                    )
             webrtc_log.info(
                 "pc cleanup completed",
                 extra={"sessionid": sessionid},

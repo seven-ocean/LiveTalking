@@ -106,15 +106,27 @@ _avatar_load_lock = Lock()  # 保证同一时刻只有一个 avatar 冷加载（
 _AVATAR_CACHE_MAX = int(os.getenv("ZL_AVATAR_CACHE_MAX", "2"))
 _avatar_last_used: Dict[str, float] = {}
 _avatar_evict_lock = Lock()
+# 预览/发布页：已请求释放但仍在后台加载的形象；加载完成后立即丢弃
+_preview_release_lock = Lock()
+_pending_preview_release: set = set()
 
 
 def _close_avatar_payload(payload) -> None:
     """释放形象帧缓存（FrameStore 的后台线程必须显式 close，否则线程持有引用不会回收）。"""
     try:
-        frames = payload[0] if isinstance(payload, (tuple, list)) and payload else payload
-        close = getattr(frames, "close", None)
-        if callable(close):
-            close()
+        if isinstance(payload, dict):
+            parts = list(payload.values())
+        elif isinstance(payload, (tuple, list)):
+            parts = list(payload)
+        else:
+            parts = [payload]
+        for item in parts:
+            close = getattr(item, "close", None)
+            if callable(close):
+                try:
+                    close()
+                except Exception:
+                    logger.debug("关闭形象帧缓存失败", exc_info=True)
     except Exception:
         logger.debug("关闭形象帧缓存失败", exc_info=True)
 
@@ -748,13 +760,14 @@ def _evict_avatars_async(keep: str = "") -> None:
     Thread(target=_run, name="avatar-evict", daemon=True).start()
 
 
-def _release_idle_model_runtimes() -> None:
+def _release_idle_model_runtimes(force: bool = False) -> None:
     """释放长时间没有任何会话使用的模型运行时，把显存还给驱动。
 
     背景：`TALK_MODEL_SWITCH_MODE=auto` 在显存充足时会让 wav2lip / musetalk
     两套权重常驻（实测 GPU 11.5GB → 27GB，之后即使没有任何会话也不回落）。
     两套模型常驻后新会话只剩 ~4GB 余量，切换后会明显更卡。这里在会话回收任务里
     定期把「无会话 + 空闲超阈值」的模型释放掉；切回旧模型时按懒加载重新加载。
+    force=True 用于预览页关闭后立即回收未被任何会话使用的模型。
     """
     if not _model_runtimes:
         return
@@ -762,7 +775,7 @@ def _release_idle_model_runtimes() -> None:
         idle_limit = float(os.environ.get("ZL_MODEL_IDLE_RELEASE_SECONDS", "180"))
     except (TypeError, ValueError):
         idle_limit = 180.0
-    if idle_limit <= 0:
+    if idle_limit <= 0 and not force:
         return
     if not _model_load_lock.acquire(blocking=False):
         return  # 正在加载模型，下一轮再判断
@@ -791,11 +804,12 @@ def _release_idle_model_runtimes() -> None:
             if model in in_use:
                 continue
             last = _model_last_used.get(model)
-            if last is None:
-                _model_last_used[model] = now
-                continue
-            if now - last < idle_limit:
-                continue
+            if not force:
+                if last is None:
+                    _model_last_used[model] = now
+                    continue
+                if now - last < idle_limit:
+                    continue
             _model_runtimes.pop(model, None)
             _model_last_used.pop(model, None)
             for aid in list(global_avatars):
@@ -809,22 +823,84 @@ def _release_idle_model_runtimes() -> None:
         if released:
             import torch
 
-            if torch.cuda.is_available():
+            if torch.cuda.is_available() and (not force or session_manager.active_count() == 0):
                 torch.cuda.empty_cache()
-            logger.info(
-                "模型空闲回收: %s（空闲 > %.0fs；剩余常驻 %s）",
-                ", ".join(released), idle_limit, list(_model_runtimes.keys()) or "无",
-            )
+            if force:
+                logger.info(
+                    "模型立即释放: %s（剩余常驻 %s）",
+                    ", ".join(released), list(_model_runtimes.keys()) or "无",
+                )
+            else:
+                logger.info(
+                    "模型空闲回收: %s（空闲 > %.0fs；剩余常驻 %s）",
+                    ", ".join(released), idle_limit, list(_model_runtimes.keys()) or "无",
+                )
     except Exception:
         logger.exception("模型空闲回收失败")
     finally:
         _model_load_lock.release()
 
 
+def release_preview_resources(avatar_id=None) -> None:
+    """预览/发布页会话关闭后立即释放独占资源（形象帧/模型/显存/主机内存）。"""
+    active = _active_avatar_ids()
+    dropped = []
+    target = (avatar_id or "").strip() if isinstance(avatar_id, str) else ""
+    if target and target not in active:
+        st = _avatar_state.get(target) or {}
+        if global_avatars.get(target) is None and st.get("status") == "loading":
+            with _preview_release_lock:
+                _pending_preview_release.add(target)
+        if target in global_avatars:
+            _drop_avatar(target)
+            dropped.append(target)
+    if session_manager.active_count() == 0:
+        for aid in list(global_avatars):
+            if aid in active:
+                continue
+            _drop_avatar(aid)
+            if aid not in dropped:
+                dropped.append(aid)
+        with _preview_release_lock:
+            for aid in list(_avatar_state):
+                if aid not in active:
+                    _pending_preview_release.add(aid)
+    if dropped:
+        logger.info("预览会话结束立即释放形象缓存: %s（当前 %d 套）",
+                    ", ".join(dropped), len(global_avatars))
+
+    def _reclaim_preview_memory():
+        try:
+            _release_idle_model_runtimes(force=True)
+        except Exception:
+            logger.exception("预览会话模型释放失败")
+        if session_manager.active_count() == 0:
+            session_manager.release_gpu_cache()
+            try:
+                gc.collect()
+                try:
+                    import ctypes
+                    ctypes.CDLL(None).malloc_trim(0)
+                except Exception:
+                    pass
+            except Exception:
+                logger.debug("预览会话回收主机内存失败", exc_info=True)
+
+    # 模型释放/empty_cache 在 MACA 上可能耗时数百 ms，放后台线程避免卡事件循环
+    Thread(target=_reclaim_preview_memory, name="preview-release-mem", daemon=True).start()
+
+
 def _safe_load_avatar(avatar_id: str):
     """后台线程入口：吞掉异常，仅记录日志（状态已写入注册表）。"""
     try:
         get_or_load_avatar(avatar_id)
+        with _preview_release_lock:
+            release_now = avatar_id in _pending_preview_release
+            if release_now:
+                _pending_preview_release.discard(avatar_id)
+        if release_now and avatar_id not in _active_avatar_ids():
+            _drop_avatar(avatar_id)
+            logger.info("预热形象在加载完成后立即释放: %s", avatar_id)
     except BaseException:
         logger.exception("背景预热 avatar 失败: %s", avatar_id)
 
@@ -880,6 +956,7 @@ def build_avatar_session(sessionid:str, params:dict)->BaseAvatar:
 
     avatar_id = params.get('avatar') or opt.avatar_id
     opt_this.avatar_id = avatar_id
+    opt_this.preview = bool(params.get('preview'))
 
     def _avatar_mel_scale():
         """按形象覆盖 384 张口幅度：avatar.json 的 effective_params.wav2lip384_mel_scale。"""
@@ -1408,6 +1485,7 @@ def main():
 
     # init rtc manager
     session_manager.init_builder(build_avatar_session)
+    session_manager.set_release_resources_hook(release_preview_resources)
     rtc_manager = RTCManager(opt)
 
     def _model_stats():

@@ -40,7 +40,21 @@ class SessionManager:
             self.last_active: Dict[str, float] = {}
             # 会话创建时间：容量满时按“最旧”释放，与 last_active 分开记录
             self.created_at: Dict[str, float] = {}
+            # 预览/发布页会话释放回调（由 app.py 注册）：立即回收形象帧/模型/显存
+            self.release_resources_hook = None
             self.initialized = True
+
+    def set_release_resources_hook(self, fn):
+        self.release_resources_hook = fn
+
+    def release_preview_resources(self, avatar_id: Optional[str] = None) -> None:
+        fn = self.release_resources_hook
+        if not callable(fn):
+            return
+        try:
+            fn(avatar_id)
+        except Exception:
+            logger.exception("预览资源释放回调失败 avatar_id=%s", avatar_id)
 
     def touch(self, sessionid: str) -> None:
         """标记会话有活跃使用（收到 /offer、/human、/humanaudio、WS 连接等）。"""
@@ -183,15 +197,28 @@ class SessionManager:
                 player.force_stop()
         except Exception:
             logger.exception("强制停止 HumanPlayer 失败 sessionid=%s", sessionid)
+        # 关闭会话自有的动作帧 FrameStore，否则后台线程会一直持有缓存引用
+        if avatar_session is not None:
+            close = getattr(avatar_session, "close", None)
+            if callable(close):
+                try:
+                    close()
+                except Exception:
+                    logger.exception("关闭会话资源失败 sessionid=%s", sessionid)
         if sessionid in self.sessions:
             logger.info(f"Removing session {sessionid}")
             self.sessions.pop(sessionid, None)
         self.last_active.pop(sessionid, None)
         self.created_at.pop(sessionid, None)
         self.leases.pop(sessionid, None)
+        self.lease_at.pop(sessionid, None)
         self.pending_destroy.discard(sessionid)
         if not self.sessions:
             self.release_gpu_cache()
+        if avatar_session is not None:
+            sess_opt = getattr(avatar_session, "opt", None)
+            if bool(getattr(sess_opt, "preview", False)):
+                self.release_preview_resources(getattr(sess_opt, "avatar_id", None))
 
     @staticmethod
     def release_gpu_cache():

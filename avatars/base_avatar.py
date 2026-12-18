@@ -384,9 +384,12 @@ class BaseAvatar:
                 logger.warning(f"[custom] 跳过动作 audiotype={item['audiotype']}: imgpath 无匹配图片: {item.get('imgpath')}")
                 continue
             input_img_list = sorted(input_img_list, key=lambda x: int(os.path.splitext(os.path.basename(x))[0]))
-            from server.avatar_frames import open_dir_store
-            self.custom_img_cycle[item['audiotype']] = open_dir_store(
-                item['imgpath'], name=f"action:{avatar_id}:{item['audiotype']}")
+            try:
+                from server.avatar_frames import open_dir_store
+                self.custom_img_cycle[item['audiotype']] = open_dir_store(
+                    item['imgpath'], name=f"action:{avatar_id}:{item['audiotype']}")
+            except ImportError:
+                self.custom_img_cycle[item['audiotype']] = read_imgs(input_img_list)
             if item.get('audiopath'):
                 if os.path.exists(item['audiopath']):
                     self.custom_audio_cycle[item['audiotype']], sample_rate = sf.read(item['audiopath'], dtype='float32')
@@ -401,6 +404,27 @@ class BaseAvatar:
             self.custom_audio_index[key] = 0
         for key in self.custom_index:
             self.custom_index[key] = 0
+
+    def close(self):
+        """释放会话自有资源：动作帧 FrameStore 的后台线程持有引用，必须显式 close。"""
+        for store in list(getattr(self, "custom_img_cycle", {}).values()):
+            close = getattr(store, "close", None)
+            if callable(close):
+                try:
+                    close()
+                except Exception:
+                    logger.debug("关闭动作帧缓存失败", exc_info=True)
+        try:
+            self.custom_img_cycle.clear()
+            self.custom_audio_cycle.clear()
+        except Exception:
+            pass
+        output = getattr(self, "output", None)
+        if output is not None:
+            try:
+                output._player = None
+            except Exception:
+                pass
 
     def notify(self, eventpoint:dict):
         if eventpoint and eventpoint.get('status'):

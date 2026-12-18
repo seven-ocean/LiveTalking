@@ -223,10 +223,18 @@ async def admin_sessions(request):
 
 
 async def stop_session(request):
-    """显式停止并释放指定会话资源"""
+    """显式停止并释放指定会话资源；预览会话关闭后立即释放形象/模型/显存"""
     try:
         params = await request.json()
-        sessionid = params.get('sessionid', '')
+        sessionid = params.get('sessionid', '') or ''
+        raw_preview = params.get('preview')
+        preview = raw_preview is True or str(raw_preview or '').strip().lower() in (
+            '1', 'true', 'yes', 'on',
+        )
+        avatar_id = str(params.get('avatar') or '').strip()
+        existing = session_manager.get_session(sessionid) if sessionid else None
+        if existing is not None and not avatar_id:
+            avatar_id = str(getattr(getattr(existing, 'opt', None), 'avatar_id', '') or '')
         session_manager.stop_session(sessionid)
         session_manager.remove_session(sessionid)
         # 释放会话时把残留的 pc 一并关掉，否则 track 会重新拉起 render 循环（表现为越切越卡）
@@ -240,6 +248,9 @@ async def stop_session(request):
                 rtc_manager.session_tab.pop(sessionid, None)
             except Exception:
                 pass
+        # 无会话的预热资源（/warmup 加载但未建 WebRTC）或被显式标记 preview 的会话
+        if preview:
+            session_manager.release_preview_resources(avatar_id)
         return json_ok()
     except Exception as e:
         logger.exception('stop_session exception:')
