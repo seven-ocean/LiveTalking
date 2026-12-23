@@ -38,15 +38,15 @@ def _is_auto(value) -> bool:
 
 
 def resolve_work_resolution(value):
-    """返回 (名称, 长边上限, 是否保留原分辨率)。"""
-    key = str(value or "720p").strip().lower()
+    """返回 (名称, 长边上限, 是否保留原分辨率)。默认 1080p。"""
+    key = str(value or "1080p").strip().lower()
     if key in ("source", "original", "4k", "keep", "keep_original"):
         return "source", 0, True
     if key in ("720p", "720"):
         return "720p", RESOLUTION_PRESETS["720p"], False
     if key in ("1080p", "1080"):
         return "1080p", RESOLUTION_PRESETS["1080p"], False
-    return "720p", RESOLUTION_PRESETS["720p"], False
+    return "1080p", RESOLUTION_PRESETS["1080p"], False
 
 
 def _target_size(info: VideoInfo, max_long_side: int, keep_original: bool):
@@ -67,9 +67,10 @@ def _auto_face_det_batch_size(height: int) -> int:
     return 1
 
 
-def _auto_pads(height: int):
-    # 1080p 约 10px，4K 约 20px；只扩下边，保持原有 [上, 下, 左, 右] 语义
-    return [0, max(10, int(round(height / 108.0))), 0, 0]
+def _auto_pads(width: int, height: int):
+    # 按短边计算：1080p 约 10px，4K 约 20px；只扩下边，保持原有 [上, 下, 左, 右] 语义
+    short = min(int(width or 0), int(height or 0)) or int(height or 0) or int(width or 0)
+    return [0, max(10, int(round(short / 108.0))), 0, 0]
 
 
 def _auto_extra_margin(height: int) -> int:
@@ -127,7 +128,7 @@ def resolve_avatar_params(model: str, info: VideoInfo, form, auto_params=True, e
     )
     work_width, work_height = _target_size(info, max_long_side, keep_original)
 
-    default_pads = _auto_pads(work_height)
+    default_pads = _auto_pads(work_width, work_height)
     default_margin = _auto_extra_margin(work_height)
     default_batch = _auto_face_det_batch_size(work_height)
 

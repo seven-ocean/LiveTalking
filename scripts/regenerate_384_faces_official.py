@@ -62,8 +62,8 @@ def _bottom_pad(meta):
             return max(0, int(pads[1]))
         except (TypeError, ValueError):
             pass
-    # _auto_pads(4K) 的默认值
-    return 36
+    # _auto_pads(4K 短边 2160) 的默认值
+    return 20
 
 
 def regenerate(avatar_id, dry_run=False):

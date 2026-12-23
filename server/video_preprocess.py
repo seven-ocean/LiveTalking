@@ -182,10 +182,15 @@ def normalize_video(src: str, dst: str, max_long_side: int = DEFAULT_MAX_LONG_SI
     out_dir = os.path.dirname(os.path.abspath(dst))
     os.makedirs(out_dir, exist_ok=True)
     filters = []
-    if not keep_original:
+    need_scale = (
+        not keep_original
+        and max_long_side > 0
+        and max(info.display_width, info.display_height) > max_long_side
+    )
+    if need_scale:
         filters.append(
             "scale=w='min(%d,iw)':h='min(%d,ih)':"
-            "force_original_aspect_ratio=decrease:force_divisible_by=2"
+            "force_original_aspect_ratio=decrease:force_divisible_by=2:flags=lanczos"
             % (max_long_side, max_long_side)
         )
     filters.append("fps=%d" % TARGET_FPS)
@@ -201,7 +206,7 @@ def normalize_video(src: str, dst: str, max_long_side: int = DEFAULT_MAX_LONG_SI
     cmd += [
         "-map", "0:v:0", "-map", "0:a?",
         "-vf", ",".join(filters),
-        "-c:v", "libx264", "-preset", "veryfast", "-crf", "18",
+        "-c:v", "libx264", "-preset", "medium", "-crf", "14",
         "-pix_fmt", "yuv420p",
         "-c:a", "aac", "-b:a", "128k",
         "-movflags", "+faststart",

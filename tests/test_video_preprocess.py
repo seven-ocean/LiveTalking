@@ -22,6 +22,7 @@ import cv2  # noqa: E402
 
 from server.avatar_params import resolve_avatar_params  # noqa: E402
 from server.video_preprocess import (  # noqa: E402
+    VideoInfo,
     estimate_base_memory,
     normalize_video,
     probe_video,
@@ -119,6 +120,20 @@ class VideoPreprocessTest(unittest.TestCase):
         self.assertEqual((keep["work_width"], keep["work_height"]), (3840, 2160))
         self.assertEqual(keep["face_det_batch_size"], 1)
         self.assertGreaterEqual(keep["pads"][1], 10)
+
+        # 竖屏 1080p：默认 1080p + 短边 pads=10（对齐官方 [0,10,0,0]）
+        vertical = VideoInfo(1080, 1920, 25.0, 10.0)
+        vparams = resolve_avatar_params("wav2lip", vertical, {}, auto_params=True)
+        self.assertEqual(vparams["work_resolution"], "1080p")
+        self.assertEqual((vparams["work_width"], vparams["work_height"]), (1080, 1920))
+        self.assertEqual(vparams["pads"], [0, 10, 0, 0])
+
+        # 竖屏 4K source：短边 2160 → pads=20
+        vertical4k = VideoInfo(2160, 3840, 25.0, 10.0)
+        v4k = resolve_avatar_params(
+            "wav2lip", vertical4k, {"work_resolution": "source"}, auto_params=True
+        )
+        self.assertEqual(v4k["pads"], [0, 20, 0, 0])
 
         self.assertGreater(estimate_base_memory(250, 1920, 1080), 0)
 

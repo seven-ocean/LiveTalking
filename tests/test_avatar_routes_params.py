@@ -103,10 +103,10 @@ class AvatarRouteParamsTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["code"], 0, result)
         params = self.captured["params"]
         self.assertEqual(params["img_size"], 256)
-        self.assertEqual(params["face_det_batch_size"], 8)  # 720p
+        self.assertEqual(params["face_det_batch_size"], 8)  # 源 1280x720（默认 1080p 上限内不缩放）
         self.assertEqual(params["pads"], [0, 10, 0, 0])
         effective = params["effective_params"]
-        self.assertEqual(effective["work_resolution"], "720p")
+        self.assertEqual(effective["work_resolution"], "1080p")
         self.assertEqual((effective["work_width"], effective["work_height"]), (1280, 720))
         self.assertEqual(params["source_info"]["width"], 1280)
 

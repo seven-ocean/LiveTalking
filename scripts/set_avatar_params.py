@@ -68,14 +68,15 @@ def _infer_coords_pad(meta):
     ep = meta.get("effective_params") or {}
     if ep.get("coords_pad") is not None:
         return int(ep["coords_pad"])
+    width = int(meta.get("work_width") or 0)
     height = int(meta.get("work_height") or 0)
     if ep.get("auto_params", True):
-        return int(_auto_pads(height)[1])
+        return int(_auto_pads(width, height)[1])
     pads = ep.get("pads") or [0, 10, 0, 0]
     try:
         return int(pads[1])
     except (TypeError, ValueError, IndexError):
-        return int(_auto_pads(height)[1])
+        return int(_auto_pads(width, height)[1])
 
 
 def _pick_frames(avatar_dir, count):

@@ -299,6 +299,12 @@ class LipReal(BaseAvatar):
         mode = self._avatar_mask_mode()
         if not enabled_for(face_size, mode=mode):
             return None
+        if int(face_size or 0) <= 256:
+            logger.warning(
+                "[wav2lip] WARNING mask blender enabled for small face_size=%d mode=%s avatar=%s "
+                "（官方 256 为硬贴回，如非刻意 A/B 请检查 ZL_WAV2LIP_MASK 与 avatar.json.wav2lip_mask）",
+                face_size, mode or "auto", getattr(getattr(self, "opt", None), "avatar_id", "?"),
+            )
         blender = getattr(self, "_mask_blender", None)
         if blender is None:
             blender = MaskBlender(mode=mode)
@@ -352,11 +358,11 @@ class LipReal(BaseAvatar):
             combine_frame = self.frame_list_cycle[idx].copy()
         _t1 = time.perf_counter()
         y1, y2, x1, x2 = bbox
-        # 384 贴回走快速路径：mask 在 384 上算，这里用线性放大即可（省 4K bbox 的 LANCZOS 成本）
+        # 256/384 一律线性插值贴回，与官方 LiveTalking 的 cv2.resize 默认行为一致
+        # （256 用 LANCZOS4 时各向异性缩放会产生振铃/过冲，嘴唇易发糊）
         face_size = self.face_list_cycle[0].shape[0] if len(self.face_list_cycle) else 0
-        interp = cv2.INTER_LINEAR if face_size >= 384 else cv2.INTER_LANCZOS4
         res_frame = cv2.resize(pred_frame.astype(np.uint8),(x2-x1,y2-y1),
-                               interpolation=interp)
+                               interpolation=cv2.INTER_LINEAR)
         _t2 = time.perf_counter()
 
         # 384 人脸：官方 FaceStabilizer 的快速混合；掩码外保留 4K 原帧

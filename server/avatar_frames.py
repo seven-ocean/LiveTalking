@@ -30,7 +30,7 @@ FRAME_STORE_ENABLED = os.environ.get("ZL_AVATAR_FRAME_STORE", "1").strip().lower
 FRAME_CACHE_DEFAULT = int(os.environ.get("ZL_AVATAR_FRAME_BUFFER", "60"))
 FRAME_WORKERS_DEFAULT = int(os.environ.get("ZL_AVATAR_FRAME_WORKERS", "4"))
 FRAME_WAIT_SECONDS = float(os.environ.get("ZL_AVATAR_FRAME_WAIT", "0.1"))
-JPEG_QUALITY = int(os.environ.get("ZL_AVATAR_JPEG_QUALITY", "92"))
+JPEG_QUALITY = int(os.environ.get("ZL_AVATAR_JPEG_QUALITY", "96"))
 RT_DIR_NAME = "full_imgs_rt"
 
 _STORES = weakref.WeakSet()
@@ -90,19 +90,21 @@ def ensure_jpeg_sequence(src_dir, dst_dir, meta_path, long_side=0,
 
     stamp = _source_stamp(src)
     meta = _read_json(meta_path) or {}
-    if (meta.get("source_count") == stamp["count"]
-            and meta.get("source_last_mtime") == stamp["last_mtime"]
-            and meta.get("source_last_size") == stamp["last_size"]
-            and os.path.isdir(dst_dir)
-            and len(_frame_paths(dst_dir)) == stamp["count"]):
-        return dst_dir
-
     first = cv2.imread(src[0], cv2.IMREAD_COLOR)
     if first is None:
         raise RuntimeError(f"无法读取首帧: {src[0]}")
     height, width = first.shape[:2]
     out_w, out_h = _target_size(width, height, long_side)
     del first
+
+    if (meta.get("source_count") == stamp["count"]
+            and meta.get("source_last_mtime") == stamp["last_mtime"]
+            and meta.get("source_last_size") == stamp["last_size"]
+            and int(meta.get("quality") or 0) == int(quality)
+            and (meta.get("width"), meta.get("height")) == (out_w, out_h)
+            and os.path.isdir(dst_dir)
+            and len(_frame_paths(dst_dir)) == stamp["count"]):
+        return dst_dir
 
     tmp_dir = f"{dst_dir}.tmp-{os.getpid()}"
     shutil.rmtree(tmp_dir, ignore_errors=True)
